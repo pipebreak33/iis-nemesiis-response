@@ -280,7 +280,7 @@ try {
     if ($queue.Count -gt 0) {
         if (Get-Process wusa -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: wusa already running' 1 }
         if (Test-ServicingBusy) { Complete-Run 'FAILED: servicing in progress (TiWorker is working), wait and run again' 1 }
-        if (Test-RebootPending) { Complete-Run 'REBOOT PENDING: restart before installing, then run again' 1 }
+        if (Test-RebootPending) { Complete-Run 'REBOOT PENDING: restart before installing, then run again' }
         $freeGB = (Get-PSDrive -Name $env:SystemDrive.Substring(0,1)).Free / 1GB
         if ($freeGB -lt 10) { Complete-Run ('FAILED: only {0:N1} GB free' -f $freeGB) 1 }
 
