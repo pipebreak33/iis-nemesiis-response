@@ -241,7 +241,11 @@ try {
         26100 = @{ Kb = 'KB5143580'; Ubr = 34034 }
     }
     $target = $iisTargets[$build]
-    if ($os.InstallationType -notlike 'Server*' -or -not $target) { Complete-Run "SKIPPED: unsupported OS (build $build)" }
+    if ($os.InstallationType -notlike 'Server*' -or -not $target) {
+        # 2012/2012 R2 (builds 9200/9600): Microsoft lists no update for these releases
+        $note = if ($build -in 9200, 9600) { ', no Microsoft update listed, isolate or migrate' } else { '' }
+        Complete-Run "SKIPPED: unsupported OS ($($os.ProductName), build $build$note)"
+    }
     if (-not $IncludeNonIIS -and -not (Get-Service W3SVC -ErrorAction SilentlyContinue)) { Complete-Run 'SKIPPED: no IIS' }
 
     # IIS update. 26100.33922 is the hotpatch build.
