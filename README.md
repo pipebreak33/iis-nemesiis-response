@@ -1,0 +1,234 @@
+<div align="center">
+
+# iis-nemesiis-response
+
+**Out-of-band IIS and .NET Framework remediation on Windows Server 2016–2025**
+
+A field report and a single idempotent script for patching, fallback installation
+and ASP.NET machine-key rotation — December 2026.
+
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white)
+![Windows Server](https://img.shields.io/badge/Windows%20Server-2016%20%7C%202019%20%7C%202022%20%7C%202025-0078D4?logo=windows&logoColor=white)
+![CVE](https://img.shields.io/badge/CVE-2026--105519%20%7C%202026--142748-B60205)
+![Status](https://img.shields.io/badge/status-field%20report-lightgrey)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+[Abstract](#abstract) ·
+[Quick start](#quick-start) ·
+[Background](#1-background) ·
+[Methods](#2-methods) ·
+[Results](#3-results) ·
+[Script](#4-the-script) ·
+[Limitations](#5-limitations) ·
+[References](#references)
+
+</div>
+
+---
+
+## Abstract
+
+In December 2026 Microsoft shipped an out-of-band (OOB) security update for an
+actively exploited IIS vulnerability (CVE-2026-105519) two days after the regular
+.NET Framework update for the ASP.NET code-injection flaw CVE-2026-142748
+("NemesIIS"). We remediated three Windows Server hosts (2019 and 2016) through a
+managed RMM platform. On Server 2016 the standard installer (`wusa.exe`) rejected
+the package as *not applicable* although DISM accepted the same payload; the
+fallback added roughly one hour of unattended installation per host. This report
+records the observed behaviour, timings and verification criteria, and provides
+one script that patches and, optionally, rotates ASP.NET machine keys.
+
+> **Scope.** A practitioner report from n = 3 hosts in one environment. It is not
+> a controlled study and makes no claim about prevalence or root cause.
+
+## Quick start
+
+```powershell
+# 1. Dry run: shows what would be installed or rotated, changes nothing
+.\scripts\Update-IISServer.ps1 -RotateKeys -WhatIf
+
+# 2. Run. Installs what is missing and never restarts the server.
+.\scripts\Update-IISServer.ps1 -RotateKeys
+
+# 3. Restart when it says REBOOT REQUIRED, then run it again.
+#    The second run verifies the fix and rotates the machine keys.
+.\scripts\Update-IISServer.ps1 -RotateKeys
+```
+
+Run elevated. Test on one host first. See [Limitations](#5-limitations).
+
+| Output prefix | Meaning |
+|---|---|
+| `OK:` | Patched (and keys rotated if requested) |
+| `REBOOT REQUIRED:` | Packages installed; restart, then run again |
+| `REBOOT PENDING:` | A restart is already waiting |
+| `SKIPPED:` | No IIS, or unsupported OS build |
+| `WHATIF:` | Dry-run result |
+| `FAILED:` | See the message; exit code 1 |
+
+## 1. Background
+
+| Item | Description |
+|---|---|
+| CVE-2026-105519 | IIS flaw exploited in the wild; fixed by an OOB cumulative update on 2026-12-10 |
+| CVE-2026-142748 | ASP.NET runtime-compilation code injection in .NET Framework; fixed 2026-12-08 |
+| Restart | The host is protected only after a restart; recycling IIS is not sufficient ([MSRC][msrc]) |
+| Machine keys | Patching does not invalidate keys an attacker already obtained, so rotation is recommended after patching ([Huntress][huntress], [Unit 42][unit42]) |
+
+**Acceptance criteria — fixed OS builds**
+
+| OS | IIS update | Fixed build |
+|---|---|---|
+| Server 2016 | KB5143581 | 14393.9784 |
+| Server 2019 | KB5143582 | 17763.9625 |
+| Server 2022 | KB5143584 | 20348.6019 |
+| Server 2025 | KB5143580 (hotpatch KB5143588) | 26100.34034 (hotpatch 26100.33922) |
+
+On Server 2016 with .NET 4.6.2–4.7.2 the .NET fix ships in the December cumulative
+update itself; with .NET 4.8 it is a separate update, KB5137295
+([Field Effect][fieldeffect]). The fixed `System.Web.dll` versions (4.7.4152.0,
+4.8.4813.0, 4.8.9366.0) and the per-OS .NET KB table used by the script come from
+a single secondary source ([computingforgeeks][cfg]). **Check them against
+Microsoft's update guide before relying on them.**
+
+## 2. Methods
+
+| Aspect | Detail |
+|---|---|
+| Hosts | Server 2019 (RDS, IIS); Server 2016 (RDS, IIS, .NET 4.7.2); Server 2016 (database host with IIS, .NET 4.8). Names omitted. |
+| Delivery | Packages from Microsoft Update Catalog, installed from an elevated RMM shell. No automatic restarts. |
+| Success criteria | OS build (`UBR`) at or above the fixed build after restart; `System.Web.dll` version at or above the fixed version; for RD Web, file hashes compared with the copies in `WinSxS`. |
+| Timing | From session timestamps; resolution about one minute. |
+
+## 3. Results
+
+| Host | Installer | Install time | Restarts | Time to verified |
+|---|---|---|---|---|
+| 2019, RDS | `wusa` | ≈ 20–25 min | 1 | ≈ 30 min |
+| 2016, RDS | DISM (after `wusa` failure) | ≈ 55 min | 1 | ≈ 1 h 50 min incl. troubleshooting |
+| 2016, DB + IIS | DISM (automatic fallback) | ≈ 55 min | 2 (IIS update, then .NET 4.8 update) | ≈ 1 h 20 min to IIS fix; .NET update < 5 min |
+
+### 3.1 Observations on Server 2016
+
+1. **`wusa` returned `0x80240017` (−2145124329, *not applicable*)** for both the
+   servicing-stack update and the cumulative update. The host was at build
+   14393.9612 and the package matched OS and architecture.
+2. **`Add-WindowsPackage -Online` cannot install `.msu` files** (error
+   `0x80070032`). The `.msu` must be expanded and the inner `.cab` passed to DISM.
+3. **Expanding the `.cab` and running `dism /Online /Add-Package` succeeded** for
+   the same payload. We did not establish why `wusa` rejected it. A
+   servicing-stack applicability problem is one candidate; `CBS.log` also held
+   `0x80070776` worker-session errors from the failed attempts.
+4. **DISM progress is not a reliable indicator.** The bar sat at 1 % for more than
+   10 minutes and then advanced in steps. `TiWorker` CPU time and fresh
+   `CBS.log` entries were the dependable liveness signals (`DPX progress` is per
+   package file and restarts at 0).
+5. **A restart did not change the `wusa` result** on the affected host.
+
+### 3.2 ASP.NET machine keys
+
+All RD Web applications on the examined host used `AutoGenerate`. Editing the XML
+with `SelectSingleNode('//machineKey')` returned null because the file carries a
+namespace; `local-name()` or the IIS configuration cmdlets
+(`Set-WebConfigurationProperty`) worked. No ViewState MAC errors had been logged
+since 2026-11-01, and the RD Web pages modified during patching were
+hash-identical to the `WinSxS` originals. This is absence of evidence, not proof
+that the host was never compromised.
+
+## 4. The script
+
+[`scripts/Update-IISServer.ps1`](scripts/Update-IISServer.ps1) merges what the
+manual steps above converged on.
+
+```mermaid
+flowchart TD
+    A[Start] --> B{IIS present and<br/>OS supported?}
+    B -- no --> S[SKIPPED]
+    B -- yes --> C[Compare OS build and<br/>System.Web version<br/>with fixed values]
+    C --> D{Anything missing?}
+    D -- yes --> E[Download from Update Catalog<br/>verify signature]
+    E --> F[wusa]
+    F -- not applicable --> G[Expand .cab, DISM /Add-Package]
+    F -- ok --> H
+    G --> H[REBOOT REQUIRED<br/>exit 0, no restart]
+    D -- no --> I{Restart pending?}
+    I -- yes --> J[REBOOT PENDING]
+    I -- no --> K{-RotateKeys?}
+    K -- no --> L[OK: patched]
+    K -- yes --> M[Back up web.config<br/>write new machineKey<br/>to each managed site/app]
+    M --> N[iisreset, record marker<br/>OK: keys rotated]
+```
+
+1. Skips hosts without IIS and unsupported builds.
+2. Computes what is missing from the OS build and `System.Web.dll` version.
+3. Downloads from Update Catalog, verifies Authenticode signatures, installs with
+   `wusa` and falls back to DISM on *not applicable*. Servicing stack first on
+   2016. Never restarts.
+4. With `-RotateKeys`, and only when patched with no restart pending, writes new
+   explicit `machineKey` values to every managed IIS site and application
+   (Exchange and SharePoint skipped), backs up `web.config`, restarts IIS and
+   records a marker so a second run does not rotate again (`-Force` overrides).
+
+Keys are never printed, only a four-byte fingerprint.
+
+| Parameter | Purpose |
+|---|---|
+| `-RotateKeys` | Rotate ASP.NET machine keys once patched |
+| `-Force` | Rotate again although a rotation is recorded |
+| `-IncludeNonIIS` | Also run on servers without IIS |
+| `-NoIisReset` | Do not restart IIS after rotation |
+| `-WorkDir`, `-BackupDir` | Download and backup folders |
+| `-CustomField` | NinjaOne text field that receives the result line |
+| `-WhatIf` | Dry run |
+
+## 5. Limitations
+
+- n = 3 hosts, one environment, no control group.
+- The combined script has **not been run end to end**. Its predecessors (separate
+  patch scripts and one-liners for key rotation) were used on the hosts above. The
+  2019/2022/2025 branches of the .NET table and the IIS-module rotation across
+  arbitrary site layouts are untested. Use `-WhatIf` first.
+- Rotation interrupts sessions and open forms. One new key pair is shared by all
+  managed applications on the host.
+- Rotation is not an intrusion investigation. If code execution is suspected,
+  treat the host as compromised ([Talos][talos]).
+- The reason for the `wusa` failure on Server 2016 is unexplained.
+
+## 6. Recommendations
+
+1. Verify by build number, not by the installer's exit code.
+2. Budget about one hour per Server 2016 host and run hosts in parallel.
+3. Patch, restart, confirm, then rotate keys — never the reverse.
+4. Keep the investigation in a separate ticket from the remediation.
+
+## Repository layout
+
+```
+.
+├── README.md
+├── LICENSE
+└── scripts/
+    └── Update-IISServer.ps1
+```
+
+## References
+
+[msrc]: https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519
+[huntress]: https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet
+[unit42]: https://unit42.paloaltonetworks.com/nemesiis-cve-2026-142748/
+[talos]: https://blog.talosintelligence.com/cve-2026-142748-nemesiis-exploitation/
+[fieldeffect]: https://fieldeffect.com/blog/mass-exploitation-nemesiis-cve-2026-142748
+[cfg]: https://computingforgeeks.com/nemesiis-cve-2026-142748/
+
+1. Microsoft Security Response Center — [customer guidance for CVE-2026-105519][msrc]
+2. Huntress — [exploitation of NemesIIS][huntress]
+3. Palo Alto Networks Unit 42 — [NemesIIS analysis][unit42]
+4. Cisco Talos — [CVE-2026-142748 and CVE-2026-145705][talos]
+5. Field Effect — [mass exploitation of NemesIIS][fieldeffect]
+6. computingforgeeks — [NemesIIS: check, patch and hunt][cfg]
+
+## Disclaimer
+
+Provided as is, without warranty. Test before production use and take a backup or
+snapshot first. This is not a substitute for Microsoft's own guidance or for an
+incident-response process.

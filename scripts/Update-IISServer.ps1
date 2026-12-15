@@ -1,0 +1,281 @@
+﻿<#
+.SYNOPSIS
+    Patches a Windows Server with IIS against the December 2026 IIS and .NET
+    Framework vulnerabilities and, optionally, rotates the ASP.NET machine keys.
+.DESCRIPTION
+    Server 2016-2025. Run it, restart when told to, run it again.
+    1. Installs what is missing: servicing stack (2016), the IIS security
+       update and the .NET Framework update. Packages come from Microsoft
+       Update Catalog, signatures are verified, wusa is used first with DISM
+       as fallback. The server is never restarted by the script.
+    2. With -RotateKeys, and only when everything is installed and no restart
+       is pending, writes new explicit machineKey values for every managed
+       IIS site and application and restarts IIS. Exchange and SharePoint
+       are skipped. Old web.config files are backed up first.
+    Key rotation does not replace an intrusion check.
+    Exit 0 = done or restart needed. Exit 1 = failed.
+.PARAMETER RotateKeys
+    Rotate the ASP.NET machine keys once the server is patched.
+.PARAMETER Force
+    Rotate again even if a previous rotation is recorded.
+.PARAMETER IncludeNonIIS
+    Also run on servers without IIS.
+.PARAMETER NoIisReset
+    Do not restart IIS after rotating keys.
+.PARAMETER WorkDir
+    Download folder. Removed after successful installations.
+.PARAMETER BackupDir
+    Folder for web.config backups. They contain the old keys; delete when
+    the applications are verified.
+.PARAMETER CustomField
+    Optional NinjaOne text custom field that receives the result line.
+.EXAMPLE
+    .\Update-IISServer.ps1 -RotateKeys -WhatIf
+.NOTES
+    Author:  André
+    Created: 2026-12-15
+#>
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [switch]$RotateKeys,
+    [switch]$Force,
+    [switch]$IncludeNonIIS,
+    [switch]$NoIisReset,
+    [string]$WorkDir = 'C:\Temp\IISServerUpdate',
+    [string]$BackupDir = 'C:\Temp\MachineKeyBackup',
+    [string]$CustomField
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$MarkerKey = 'HKLM:\SOFTWARE\ServerPatching'
+
+function Complete-Run {
+    param([string]$Status, [int]$Code = 0)
+    $line = "$Status | $env:COMPUTERNAME"
+    Write-Output $line
+    if ($CustomField -and -not $WhatIfPreference) { Ninja-Property-Set $CustomField $line }
+    exit $Code
+}
+
+function Test-RebootPending {
+    (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+    (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+}
+
+function Get-SystemWebVersion {
+    $file = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\System.Web.dll'
+    if (-not (Test-Path $file)) { return $null }
+    $v = (Get-Item $file).VersionInfo
+    [version]('{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart)
+}
+
+function Get-Fingerprint {
+    param([string]$Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
+    $sha.Dispose()
+    -join ($hash[0..3] | ForEach-Object { $_.ToString('X2') })
+}
+
+function New-HexKey {
+    param([int]$Bytes)
+    $buffer = New-Object byte[] $Bytes
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($buffer)
+    $rng.Dispose()
+    -join ($buffer | ForEach-Object { $_.ToString('X2') })
+}
+
+function Install-CatalogPackage {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$Kb)
+
+    # Find the server x64 package in the catalog
+    $search = Invoke-WebRequest -UseBasicParsing -Headers @{ 'Accept-Language' = 'en-US' } `
+        -Uri "https://www.catalog.update.microsoft.com/Search.aspx?q=$Kb"
+    $rows = [regex]::Matches($search.Content, '(?s)<a id=[''"]([0-9a-f-]{36})_link[''"][^>]*>(.*?)</a>')
+    $row = $rows | Where-Object { $_.Groups[2].Value -match 'server.*x64' } | Select-Object -First 1
+    if (-not $row) { throw "$Kb not found in catalog" }
+    $id = $row.Groups[1].Value
+
+    $body = @{ updateIDs = "[{`"size`":0,`"languages`":`"`",`"uidInfo`":`"$id`",`"updateID`":`"$id`"}]" }
+    $dialog = Invoke-WebRequest -UseBasicParsing -Method Post -Body $body `
+        -Uri 'https://www.catalog.update.microsoft.com/DownloadDialog.aspx'
+    # Some versions list prerequisite (checkpoint) packages as well
+    $urls = @([regex]::Matches($dialog.Content, 'https?://[^''"]+\.msu') | ForEach-Object Value | Sort-Object -Unique)
+    if (-not ($urls -match $Kb)) { throw "no download link for $Kb" }
+
+    if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Download and install $Kb")) { return }
+
+    $folder = Join-Path $WorkDir $Kb
+    New-Item $folder -ItemType Directory -Force | Out-Null
+    foreach ($url in $urls) {
+        $file = Join-Path $folder ([IO.Path]::GetFileName($url))
+        Start-BitsTransfer -Source $url -Destination $file
+        if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw "invalid signature on $file" }
+    }
+
+    $package = Get-ChildItem $folder -Filter "*$($Kb.ToLower())*.msu" | Select-Object -First 1
+    # Server 2025 needs DISM for checkpoint updates; older DISM cannot add .msu online
+    if ([Environment]::OSVersion.Version.Build -ge 26100) {
+        Add-WindowsPackage -Online -PackagePath $package.FullName -NoRestart | Out-Null
+    }
+    else {
+        $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
+        # 0 = done, 3010 = reboot required, 2359302 = already installed
+        if ($run.ExitCode -eq -2145124329) {
+            # wusa can report "not applicable" although DISM accepts the cab
+            $cabDir = Join-Path $folder 'cab'
+            New-Item $cabDir -ItemType Directory -Force | Out-Null
+            & expand.exe '-F:*.cab' $package.FullName $cabDir | Out-Null
+            $cab = Get-ChildItem $cabDir -Filter "*$Kb*.cab" | Select-Object -First 1
+            if (-not $cab) { throw "no cab for $Kb in package" }
+            & dism.exe /Online /Add-Package "/PackagePath:$($cab.FullName)" /NoRestart | Out-Host
+            if ($LASTEXITCODE -notin 0, 3010) { throw "DISM exit code $LASTEXITCODE for $Kb" }
+        }
+        elseif ($run.ExitCode -notin 0, 3010, 2359302) { throw "wusa exit code $($run.ExitCode) for $Kb" }
+    }
+}
+
+
+function Update-MachineKeys {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    try { Import-Module WebAdministration } catch { throw 'WebAdministration module not available' }
+
+    $targets = New-Object System.Collections.Generic.List[object]
+    foreach ($site in Get-Website) {
+        $targets.Add([pscustomobject]@{
+            PsPath = "IIS:\Sites\$($site.name)"; Pool = $site.applicationPool
+            Physical = [Environment]::ExpandEnvironmentVariables($site.physicalPath) })
+        foreach ($app in @(Get-WebApplication -Site $site.name)) {
+            $targets.Add([pscustomobject]@{
+                PsPath = "IIS:\Sites\$($site.name)$($app.path -replace '/', '\')"; Pool = $app.applicationPool
+                Physical = [Environment]::ExpandEnvironmentVariables($app.PhysicalPath) })
+        }
+    }
+
+    $validation = New-HexKey 64
+    $decryption = New-HexKey 32
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $done = 0
+    $skipped = @()
+
+    foreach ($t in $targets) {
+        $runtime = (Get-ItemProperty "IIS:\AppPools\$($t.Pool)" -Name managedRuntimeVersion).managedRuntimeVersion
+        if (-not $runtime) { $skipped += "$($t.PsPath) (no managed runtime)"; continue }
+        if ($t.Physical -match 'Exchange|SharePoint|Web Server Extensions') { $skipped += "$($t.PsPath) (Exchange/SharePoint)"; continue }
+        if (-not (Test-Path $t.Physical)) { $skipped += "$($t.PsPath) (path missing)"; continue }
+
+        if (-not $PSCmdlet.ShouldProcess($t.PsPath, 'Replace machineKey')) { $done++; continue }
+
+        $config = Join-Path $t.Physical 'web.config'
+        if (Test-Path $config) {
+            New-Item $BackupDir -ItemType Directory -Force | Out-Null
+            Copy-Item $config (Join-Path $BackupDir ("$stamp-$done-web.config"))
+        }
+        $values = [ordered]@{ validationKey = $validation; decryptionKey = $decryption; validation = 'HMACSHA256'; decryption = 'AES' }
+        foreach ($name in $values.Keys) {
+            Set-WebConfigurationProperty -PSPath $t.PsPath -Filter 'system.web/machineKey' -Name $name -Value $values[$name]
+        }
+        $read = (Get-WebConfigurationProperty -PSPath $t.PsPath -Filter 'system.web/machineKey' -Name validationKey).Value
+        if ($read -ne $validation) { throw "Verification failed for $($t.PsPath)" }
+        Write-Host "ROTATED: $($t.PsPath) | key $(Get-Fingerprint $read)"
+        $done++
+    }
+    foreach ($s in $skipped) { Write-Warning "Skipped $s" }
+    if (-not $WhatIfPreference) {
+        New-Item $MarkerKey -Force | Out-Null
+        Set-ItemProperty $MarkerKey -Name MachineKeysRotated -Value (Get-Date -Format 's')
+        if (-not $NoIisReset) { & iisreset.exe /restart | Out-Null }
+    }
+    return $done
+}
+
+try {
+    $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = [int]$os.CurrentBuildNumber
+    $ubr = [int]$os.UBR
+
+    $iisTargets = @{
+        14393 = @{ Kb = 'KB5143581'; Ubr = 9784; Ssu = 'KB5134638' }
+        17763 = @{ Kb = 'KB5143582'; Ubr = 9625 }
+        20348 = @{ Kb = 'KB5143584'; Ubr = 6019 }
+        26100 = @{ Kb = 'KB5143580'; Ubr = 34034 }
+    }
+    $target = $iisTargets[$build]
+    if ($os.InstallationType -notlike 'Server*' -or -not $target) { Complete-Run "SKIPPED: unsupported OS (build $build)" }
+    if (-not $IncludeNonIIS -and -not (Get-Service W3SVC -ErrorAction SilentlyContinue)) { Complete-Run 'SKIPPED: no IIS' }
+
+    # IIS update. 26100.33922 is the hotpatch build.
+    $iisFixed = ($ubr -ge $target.Ubr) -or ($build -eq 26100 -and $ubr -eq 33922)
+
+    # .NET Framework 4.x: fixed System.Web version and update by OS and release
+    $release = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction SilentlyContinue).Release
+    $webVersion = Get-SystemWebVersion
+    $expected = $null
+    $netKb = $null
+    if ($webVersion -and $release -ge 461808) {
+        if ($release -ge 533320)     { $expected = [version]'4.8.9366.0' }
+        elseif ($release -ge 528040) { $expected = [version]'4.8.4813.0' }
+        else                         { $expected = [version]'4.7.4152.0' }
+        switch ($build) {
+            14393 { if ($release -ge 528040) { $netKb = 'KB5137295' } }   # 4.7.2 and older: included in the 2016 cumulative update
+            17763 { if ($release -ge 528040) { $netKb = 'KB5137289' } else { $netKb = 'KB5137290' } }
+            20348 { if ($release -ge 533320) { $netKb = 'KB5137284' } else { $netKb = 'KB5137287' } }
+            26100 { $netKb = 'KB5137282' }
+        }
+    }
+    $netFixed = (-not $expected) -or ($webVersion -ge $expected)
+
+    $queue = New-Object System.Collections.Generic.List[string]
+    if (-not $iisFixed -and -not (Get-HotFix -Id $target.Kb -ErrorAction SilentlyContinue)) {
+        if ($target.Ssu -and -not (Get-HotFix -Id $target.Ssu -ErrorAction SilentlyContinue)) { $queue.Add($target.Ssu) }
+        $queue.Add($target.Kb)
+    }
+    if (-not $netFixed -and $netKb -and -not (Get-HotFix -Id $netKb -ErrorAction SilentlyContinue)) { $queue.Add($netKb) }
+
+    if ($queue.Count -gt 0) {
+        if (Get-Process wusa -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: wusa already running' 1 }
+        $freeGB = (Get-PSDrive -Name $env:SystemDrive.Substring(0,1)).Free / 1GB
+        if ($freeGB -lt 10) { Complete-Run ('FAILED: only {0:N1} GB free' -f $freeGB) 1 }
+
+        $installed = @()
+        $later = @()
+        foreach ($item in $queue) {
+            try {
+                Install-CatalogPackage $item
+                $installed += $item
+            }
+            catch {
+                if ($item -eq $target.Ssu) { Write-Warning "$item not installed ($($_.Exception.Message)), continuing" }
+                elseif ($installed.Count -gt 0) { Write-Warning "$item failed after $($installed -join ', '): $($_.Exception.Message)"; $later += $item }
+                else { throw }
+            }
+        }
+        if ($WhatIfPreference) { Complete-Run "WHATIF: would install $($queue -join ', ')" }
+        if ($installed.Count -gt 0 -and (Test-Path $WorkDir)) { Remove-Item $WorkDir -Recurse -Force }
+        $note = if ($later) { "; $($later -join ', ') not installed, run again after restart" } else { '; run again after restart' }
+        Complete-Run "REBOOT REQUIRED: installed $($installed -join ', ')$note"
+    }
+
+    if (Test-RebootPending) { Complete-Run 'REBOOT PENDING: restart, then run again' }
+
+    if (-not $iisFixed) { Complete-Run "FAILED: build $build.$ubr is below $($target.Ubr) and no update was found" 1 }
+    if (-not $netFixed) { Complete-Run "FAILED: System.Web $webVersion is below $expected, check the .NET Framework update" 1 }
+
+    if (-not $RotateKeys) { Complete-Run "OK: patched (build $build.$ubr, System.Web $webVersion)" }
+
+    $previous = (Get-ItemProperty $MarkerKey -Name MachineKeysRotated -ErrorAction SilentlyContinue).MachineKeysRotated
+    if ($previous -and -not $Force) { Complete-Run "OK: patched, keys already rotated $previous (use -Force to repeat)" }
+
+    $count = Update-MachineKeys
+    if ($WhatIfPreference) { Complete-Run "WHATIF: would rotate machine keys for $count site(s)/app(s)" }
+    Complete-Run "OK: patched, machine keys rotated for $count site(s)/app(s)"
+}
+catch {
+    Complete-Run "FAILED: $($_.Exception.Message)" 1
+}
