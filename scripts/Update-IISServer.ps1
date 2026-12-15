@@ -64,6 +64,18 @@ function Test-RebootPending {
     (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
 }
 
+function Test-ServicingBusy {
+    # TiWorker lingers while idle; only treat it as busy when it uses CPU
+    $before = Get-Process TiWorker -ErrorAction SilentlyContinue
+    if (-not $before) { return $false }
+    Start-Sleep -Seconds 5
+    foreach ($p in $before) {
+        $after = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+        if ($after -and ($after.CPU - $p.CPU) -gt 0.2) { return $true }
+    }
+    return $false
+}
+
 function Get-SystemWebVersion {
     $file = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\System.Web.dll'
     if (-not (Test-Path $file)) { return $null }
@@ -252,7 +264,7 @@ try {
     Write-Step "Build $build.$ubr, System.Web $webVersion, queue: $(if ($queue.Count) { $queue -join ', ' } else { 'nothing' })"
     if ($queue.Count -gt 0) {
         if (Get-Process wusa -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: wusa already running' 1 }
-        if (Get-Process TiWorker -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: servicing in progress (TiWorker running), wait and run again' 1 }
+        if (Test-ServicingBusy) { Complete-Run 'FAILED: servicing in progress (TiWorker is working), wait and run again' 1 }
         if (Test-RebootPending) { Complete-Run 'REBOOT PENDING: restart before installing, then run again' 1 }
         $freeGB = (Get-PSDrive -Name $env:SystemDrive.Substring(0,1)).Free / 1GB
         if ($freeGB -lt 10) { Complete-Run ('FAILED: only {0:N1} GB free' -f $freeGB) 1 }
