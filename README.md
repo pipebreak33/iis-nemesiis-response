@@ -212,7 +212,7 @@ manual steps above converged on.
 
 ```mermaid
 flowchart TD
-    A[Start] --> B{IIS present and<br/>OS supported?}
+    A[Start] --> B{OS supported, and IIS<br/>present or -IncludeNonIIS?}
     B -- no --> S[SKIPPED]
     B -- yes --> C[Compare OS build and<br/>System.Web version<br/>with fixed values]
     C --> D{Anything missing?}
@@ -229,7 +229,7 @@ flowchart TD
     M --> N[iisreset, record marker<br/>OK: keys rotated]
 ```
 
-1. Skips hosts without IIS and unsupported builds.
+1. Skips unsupported builds and, by default, hosts without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS.
 2. Computes what is missing from the OS build and `System.Web.dll` version.
 3. Downloads from Update Catalog, verifies Authenticode signatures, installs with
    `wusa` and falls back to DISM on *not applicable*. Servicing stack first on
@@ -241,11 +241,17 @@ flowchart TD
 
 Keys are never printed, only a four-byte fingerprint.
 
+Servers without IIS are skipped by default (`SKIPPED: no IIS`) because the
+exposed surface is the IIS/ASP.NET stack. The .NET Framework update is still
+relevant on such hosts, so for a fleet-wide run use
+`-IncludeNonIIS -RotateKeys`: hosts without IIS are patched and the rotation step
+ends with `OK: patched, no site uses a managed (ASP.NET) app pool, nothing to rotate`.
+
 | Parameter | Purpose |
 |---|---|
 | `-RotateKeys` | Rotate ASP.NET machine keys once patched |
 | `-Force` | Rotate again although a rotation is recorded |
-| `-IncludeNonIIS` | Also run on servers without IIS |
+| `-IncludeNonIIS` | Also run on servers without IIS (patches OS and .NET; key rotation is skipped when no managed site exists) |
 | `-NoIisReset` | Do not restart IIS after rotation |
 | `-WorkDir`, `-BackupDir` | Download and backup folders |
 | `-CustomField` | NinjaOne text field that receives the result line |
