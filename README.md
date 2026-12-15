@@ -105,6 +105,7 @@ Microsoft's update guide before relying on them.**
 | Host | Installer | Install time | Restarts | Time to verified |
 |---|---|---|---|---|
 | 2019, RDS | `wusa` | ≈ 20–25 min | 1 | ≈ 30 min |
+| 2019, line-of-business web app | `wusa`, then `wusa` for .NET | IIS update was already present; .NET update ≈ 1 min | 1 | ≈ 15 min incl. troubleshooting |
 | 2016, RDS | DISM (after `wusa` failure) | ≈ 55 min | 1 | ≈ 1 h 50 min incl. troubleshooting |
 | 2016, DB + IIS | DISM (automatic fallback) | ≈ 55 min | 2 (IIS update, then .NET 4.8 update) | ≈ 1 h 20 min to IIS fix; .NET update < 5 min |
 
@@ -125,7 +126,46 @@ Microsoft's update guide before relying on them.**
    package file and restarts at 0).
 5. **A restart did not change the `wusa` result** on the affected host.
 
-### 3.2 ASP.NET machine keys
+### 3.2 Observations from running the combined script
+
+The script was exercised end to end on one Server 2019 host (IIS update already
+installed, .NET update missing): `-WhatIf`, install, restart, verification and
+rotation across six sites and applications completed, ending with
+`OK: patched, machine keys rotated for 6 site(s)/app(s)`. The runs also exposed
+five defects, all fixed in the repository:
+
+1. **`-WhatIf` is inherited by every cmdlet in a `SupportsShouldProcess` script.**
+   `ForEach-Object Value` returned nothing under `-WhatIf` (PowerShell asks
+   permission to read the property), which made the catalog lookup fail. Use
+   `ForEach-Object { $_.Value }`.
+2. **`Import-Module` has no `-WhatIf` parameter in Windows PowerShell 5.1.**
+   Passing `-WhatIf:$false` raised a binding error that the script reported as
+   a missing module. Set `$WhatIfPreference` temporarily instead and surface the
+   real exception.
+3. **`Get-ItemProperty IIS:\AppPools\x -Name managedRuntimeVersion` returns the
+   value, not an object.** Reading `.managedRuntimeVersion` on it yielded null,
+   so every site was skipped as "no managed runtime" and the script still
+   reported success. `(Get-Item IIS:\AppPools\x).managedRuntimeVersion` works.
+4. **Success was reported with zero sites rotated**, and the marker and
+   `iisreset` still ran. The marker and restart are now conditional on at least
+   one rotation, and zero is reported explicitly.
+5. **`wusa` can fail with `0x80240016` (install not allowed) and `0x80240009`
+   (operation in progress)** when servicing is running or a restart is pending.
+   The script now checks for a pending restart and for a *busy* `TiWorker`
+   (CPU use over five seconds; an idle `TiWorker` lingers and must not block),
+   and falls back to DISM on `0x80240016` as it already did for
+   `0x80240017`.
+
+An unrelated finding: the endpoint-management platform's own patch policy ran
+on one host at the same time as the manual installation and produced
+`0x80240016`. Coordinate manual patching with the policy's schedule, or pause it.
+
+Killing `wusa` mid-installation was not harmless. `TiWorker` kept working, the
+next installation was refused with `0x80240009`, a restart was required, and
+the host spent roughly 15 minutes in "Getting Windows ready" before the build
+number changed. Let a running installation finish.
+
+### 3.3 ASP.NET machine keys
 
 All RD Web applications on the examined host used `AutoGenerate`. Editing the XML
 with `SelectSingleNode('//machineKey')` returned null because the file carries a
@@ -184,10 +224,10 @@ Keys are never printed, only a four-byte fingerprint.
 ## 5. Limitations
 
 - n = 3 hosts, one environment, no control group.
-- The combined script has **not been run end to end**. Its predecessors (separate
-  patch scripts and one-liners for key rotation) were used on the hosts above. The
-  2019/2022/2025 branches of the .NET table and the IIS-module rotation across
-  arbitrary site layouts are untested. Use `-WhatIf` first.
+- The combined script has been run end to end on **one** Server 2019 host. Its
+  predecessors (separate patch scripts and one-liners for key rotation) were used
+  on the Server 2016 hosts. The 2016, 2022 and 2025 paths of the combined script,
+  and the .NET table for 2022 and 2025, are untested. Use `-WhatIf` first.
 - Rotation interrupts sessions and open forms. One new key pair is shared by all
   managed applications on the host.
 - Rotation is not an intrusion investigation. If code execution is suspected,

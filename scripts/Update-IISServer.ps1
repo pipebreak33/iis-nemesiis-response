@@ -167,7 +167,11 @@ function Update-MachineKeys {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
-    try { Import-Module WebAdministration -WhatIf:$false } catch { throw 'WebAdministration module not available' }
+    $savedWhatIf = $WhatIfPreference
+    $WhatIfPreference = $false
+    try { Import-Module WebAdministration -ErrorAction Stop }
+    catch { throw "WebAdministration module not available: $($_.Exception.Message)" }
+    finally { $WhatIfPreference = $savedWhatIf }
 
     $targets = New-Object System.Collections.Generic.List[object]
     foreach ($site in Get-Website) {
@@ -188,7 +192,7 @@ function Update-MachineKeys {
     $skipped = @()
 
     foreach ($t in $targets) {
-        $runtime = (Get-ItemProperty "IIS:\AppPools\$($t.Pool)" -Name managedRuntimeVersion).managedRuntimeVersion
+        $runtime = (Get-Item "IIS:\AppPools\$($t.Pool)").managedRuntimeVersion
         if (-not $runtime) { $skipped += "$($t.PsPath) (no managed runtime)"; continue }
         if ($t.Physical -match 'Exchange|SharePoint|Web Server Extensions') { $skipped += "$($t.PsPath) (Exchange/SharePoint)"; continue }
         if (-not (Test-Path $t.Physical)) { $skipped += "$($t.PsPath) (path missing)"; continue }
@@ -210,7 +214,7 @@ function Update-MachineKeys {
         $done++
     }
     foreach ($s in $skipped) { Write-Warning "Skipped $s" }
-    if (-not $WhatIfPreference) {
+    if (-not $WhatIfPreference -and $done -gt 0) {
         New-Item $MarkerKey -Force | Out-Null
         Set-ItemProperty $MarkerKey -Name MachineKeysRotated -Value (Get-Date -Format 's')
         if (-not $NoIisReset) { & iisreset.exe /restart | Out-Null }
@@ -302,6 +306,7 @@ try {
     Write-Step 'Rotating ASP.NET machine keys'
     $count = Update-MachineKeys
     if ($WhatIfPreference) { Complete-Run "WHATIF: would rotate machine keys for $count site(s)/app(s)" }
+    if ($count -eq 0) { Complete-Run 'OK: patched, no site uses a managed (ASP.NET) app pool, nothing to rotate' }
     Complete-Run "OK: patched, machine keys rotated for $count site(s)/app(s)"
 }
 catch {
