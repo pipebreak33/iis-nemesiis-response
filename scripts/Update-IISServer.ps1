@@ -134,8 +134,8 @@ function Install-CatalogPackage {
         $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
         # 0 = done, 3010 = reboot required, 2359302 = already installed
         Write-Verbose "$Kb : wusa exit code $($run.ExitCode)"
-        if ($run.ExitCode -eq -2145124329) {
-            Write-Step "$Kb : wusa says not applicable, falling back to DISM"
+        if ($run.ExitCode -in -2145124329, -2145124330) {
+            Write-Step "$Kb : wusa refused (exit $($run.ExitCode)), falling back to DISM"
             # wusa can report "not applicable" although DISM accepts the cab
             $cabDir = Join-Path $folder 'cab'
             New-Item $cabDir -ItemType Directory -Force | Out-Null
@@ -145,6 +145,7 @@ function Install-CatalogPackage {
             & dism.exe /Online /Add-Package "/PackagePath:$($cab.FullName)" /NoRestart | Out-Host
             if ($LASTEXITCODE -notin 0, 3010) { throw "DISM exit code $LASTEXITCODE for $Kb" }
         }
+        elseif ($run.ExitCode -eq -2145124343) { throw "$Kb : another operation in progress (0x80240009), wait or restart" }
         elseif ($run.ExitCode -notin 0, 3010, 2359302) { throw "wusa exit code $($run.ExitCode) for $Kb" }
     }
 }
@@ -251,6 +252,8 @@ try {
     Write-Step "Build $build.$ubr, System.Web $webVersion, queue: $(if ($queue.Count) { $queue -join ', ' } else { 'nothing' })"
     if ($queue.Count -gt 0) {
         if (Get-Process wusa -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: wusa already running' 1 }
+        if (Get-Process TiWorker -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: servicing in progress (TiWorker running), wait and run again' 1 }
+        if (Test-RebootPending) { Complete-Run 'REBOOT PENDING: restart before installing, then run again' 1 }
         $freeGB = (Get-PSDrive -Name $env:SystemDrive.Substring(0,1)).Free / 1GB
         if ($freeGB -lt 10) { Complete-Run ('FAILED: only {0:N1} GB free' -f $freeGB) 1 }
 
