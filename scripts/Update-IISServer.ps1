@@ -57,8 +57,9 @@ function Complete-Run {
     $line = '{0} | {1} | {2:hh\:mm\:ss}' -f $Status, $env:COMPUTERNAME, $Stopwatch.Elapsed
     Write-Output $line
     if ($CustomField -and -not $WhatIfPreference) {
-        try { Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) }
-        catch { Write-Warning "Could not set custom field ${CustomField}: $($_.Exception.Message)" }
+        # Ninja-Property-Set writes a non-terminating error, so capture it instead of relying on catch
+        $result = Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) 2>&1
+        if ($result) { Write-Warning "Could not set custom field ${CustomField}: $result" }
     }
     exit $Code
 }
