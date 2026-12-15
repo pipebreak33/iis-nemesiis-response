@@ -58,9 +58,12 @@ function Complete-Run {
     Write-Output $line
     if ($CustomField) {
         # Dry runs are written too; their status line starts with WHATIF:
-        # Ninja-Property-Set writes a non-terminating error, so capture it instead of relying on catch
+        # Ninja-Property-Set writes a non-terminating error; the script-wide Stop would make it
+        # terminating and change the exit code, so capture it here instead
         $WhatIfPreference = $false
-        $result = Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) 2>&1
+        $ErrorActionPreference = 'Continue'
+        try { $result = Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) 2>&1 }
+        catch { $result = $_ }
         if ($result) { Write-Warning "Could not set custom field ${CustomField}: $result" }
     }
     exit $Code
@@ -229,6 +232,7 @@ function Update-MachineKeys {
     return $done
 }
 
+function Invoke-Main {
 try {
     $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $build = [int]$os.CurrentBuildNumber
@@ -323,3 +327,7 @@ try {
 catch {
     Complete-Run "FAILED: $($_.Exception.Message)" 1
 }
+}
+
+# Dot-sourcing (Pester) loads the functions without running anything
+if ($MyInvocation.InvocationName -ne '.') { Invoke-Main }

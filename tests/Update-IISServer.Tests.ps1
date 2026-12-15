@@ -1,0 +1,427 @@
+<#
+.SYNOPSIS
+    Pester tests for Update-IISServer.ps1. Runs on any OS: Windows-only
+    commands are stubbed and mocked, nothing touches the machine.
+.NOTES
+    Author:  André
+    Created: 2026-12-15
+    Run:     Invoke-Pester ./tests
+#>
+
+BeforeAll {
+    $ScriptPath = Join-Path $PSScriptRoot '..' 'scripts' 'Update-IISServer.ps1'
+
+    # Stubs for commands that only exist on Windows, so they can be mocked
+    function Get-Service { [CmdletBinding()] param([string]$Name) }
+    function Get-HotFix { [CmdletBinding()] param([string]$Id) }
+    function Start-BitsTransfer { param($Source, $Destination) }
+    function Get-AuthenticodeSignature { param($FilePath) }
+    function Get-Website { }
+    function Get-WebApplication { param($Site) }
+    function Set-WebConfigurationProperty { param($PSPath, $Filter, $Name, $Value) }
+    function Get-WebConfigurationProperty { param($PSPath, $Filter, $Name) }
+    function iisreset.exe { }
+    function expand.exe { }
+    function dism.exe { $global:LASTEXITCODE = $script:DismExit }
+    function Ninja-Property-Set { }
+
+    . $ScriptPath
+    $ErrorActionPreference = 'Stop'
+}
+
+Describe 'Get-Fingerprint' {
+    It 'returns the first four SHA-256 bytes as hex' {
+        Get-Fingerprint 'abc' | Should -Be 'BA7816BF'
+    }
+}
+
+Describe 'New-HexKey' {
+    It 'returns two hex characters per byte' {
+        New-HexKey 64 | Should -Match '^[0-9A-F]{128}$'
+    }
+    It 'returns a new key every time' {
+        New-HexKey 32 | Should -Not -Be (New-HexKey 32)
+    }
+}
+
+Describe 'Test-ServicingBusy' {
+    BeforeEach { Mock Start-Sleep { } }
+
+    It 'is false when TiWorker is not running' {
+        Mock Get-Process { }
+        Test-ServicingBusy | Should -BeFalse
+        Should -Invoke Start-Sleep -Times 0
+    }
+    It 'is true when TiWorker uses CPU' {
+        Mock Get-Process { [pscustomobject]@{ Id = 1; CPU = 10 } } -ParameterFilter { $Name -eq 'TiWorker' }
+        Mock Get-Process { [pscustomobject]@{ Id = 1; CPU = 11 } } -ParameterFilter { $Id -eq 1 }
+        Test-ServicingBusy | Should -BeTrue
+    }
+    It 'is false when TiWorker is idle' {
+        Mock Get-Process { [pscustomobject]@{ Id = 1; CPU = 10 } } -ParameterFilter { $Name -eq 'TiWorker' }
+        Mock Get-Process { [pscustomobject]@{ Id = 1; CPU = 10.1 } } -ParameterFilter { $Id -eq 1 }
+        Test-ServicingBusy | Should -BeFalse
+    }
+}
+
+Describe 'Install-CatalogPackage' {
+    BeforeEach {
+        $WorkDir = $TestDrive
+        $script:DismExit = 0
+        $script:SearchHtml = "<a id='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_link' href='#'>2026-12 Cumulative Update for Windows Server 2019 for x64-based Systems (KB5143582)</a>"
+        Mock Invoke-WebRequest { [pscustomobject]@{ Content = $script:SearchHtml } } -ParameterFilter { $Uri -like '*Search.aspx*' }
+        Mock Invoke-WebRequest { [pscustomobject]@{ Content = "downloadInformation[0].files[0].url = 'https://catalog.example/windows10.0-kb5143582-x64_abc.msu';" } } -ParameterFilter { $Uri -like '*DownloadDialog*' }
+        Mock Start-BitsTransfer { }
+        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid' } }
+        Mock Get-ChildItem { [pscustomobject]@{ FullName = 'pkg.msu' } } -ParameterFilter { $Filter -like '*.msu' }
+        Mock Get-ChildItem { [pscustomobject]@{ FullName = 'pkg.cab' } } -ParameterFilter { $Filter -like '*.cab' }
+        Mock Start-Process { [pscustomobject]@{ ExitCode = $script:WusaExit } }
+        Mock expand.exe { }
+        Mock dism.exe { $global:LASTEXITCODE = $script:DismExit }
+        Mock Write-Step { }
+    }
+
+    It 'accepts wusa exit code <Code>' -ForEach @(@{ Code = 0 }, @{ Code = 3010 }, @{ Code = 2359302 }) {
+        $script:WusaExit = $Code
+        { Install-CatalogPackage 'KB5143582' } | Should -Not -Throw
+        Should -Invoke Start-Process -Times 1
+        Should -Invoke dism.exe -Times 0
+    }
+    It 'falls back to DISM when wusa refuses with <Code>' -ForEach @(@{ Code = -2145124329 }, @{ Code = -2145124330 }) {
+        $script:WusaExit = $Code
+        { Install-CatalogPackage 'KB5143582' } | Should -Not -Throw
+        Should -Invoke dism.exe -Times 1
+    }
+    It 'throws when DISM fails in the fallback' {
+        $script:WusaExit = -2145124329
+        $script:DismExit = 87
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*DISM exit code 87*'
+    }
+    It 'throws a clear message on 0x80240009' {
+        $script:WusaExit = -2145124343
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*another operation in progress*'
+    }
+    It 'throws on any other wusa exit code' {
+        $script:WusaExit = 5
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*wusa exit code 5*'
+    }
+    It 'throws when the catalog has no server x64 package' {
+        $script:SearchHtml = "<a id='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_link'>Update for Windows 11 for ARM64</a>"
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*not found in catalog*'
+    }
+    It 'throws on an invalid signature and does not install' {
+        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'HashMismatch' } }
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*invalid signature*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'downloads and installs nothing with -WhatIf' {
+        Install-CatalogPackage 'KB5143582' -WhatIf
+        Should -Invoke Start-BitsTransfer -Times 0
+        Should -Invoke Start-Process -Times 0
+    }
+}
+
+Describe 'Update-MachineKeys' {
+    BeforeEach {
+        $BackupDir = Join-Path $TestDrive 'backup'
+        $NoIisReset = $false
+        $script:Written = @{}
+        $script:Sites = @([pscustomobject]@{ name = 'Web'; applicationPool = 'NetPool'; physicalPath = '/inetpub/web' })
+        $script:Pools = @{ NetPool = 'v4.0'; NoManaged = '' }
+        Mock Import-Module { } -ParameterFilter { $Name -eq 'WebAdministration' }
+        Mock Get-Website { $script:Sites }
+        Mock Get-WebApplication { }
+        Mock Get-Item { [pscustomobject]@{ managedRuntimeVersion = $script:Pools[($Path -split '\\')[-1]] } } -ParameterFilter { $Path -like 'IIS:\AppPools\*' }
+        Mock Test-Path { $true }
+        Mock New-Item { }
+        Mock Copy-Item { }
+        Mock Set-ItemProperty { }
+        Mock Set-WebConfigurationProperty { $script:Written["$PSPath|$Name"] = $Value }
+        Mock Get-WebConfigurationProperty { [pscustomobject]@{ Value = $script:Written["$PSPath|$Name"] } }
+        Mock iisreset.exe { }
+        Mock Write-Host { }
+        Mock Write-Warning { }
+    }
+
+    It 'rotates a managed site, records the marker and restarts IIS' {
+        Update-MachineKeys | Should -Be 1
+        $script:Written['IIS:\Sites\Web|validationKey'] | Should -Match '^[0-9A-F]{128}$'
+        $script:Written['IIS:\Sites\Web|decryptionKey'] | Should -Match '^[0-9A-F]{64}$'
+        $script:Written['IIS:\Sites\Web|validation'] | Should -Be 'HMACSHA256'
+        Should -Invoke Copy-Item -Times 1
+        Should -Invoke Set-ItemProperty -Times 1 -ParameterFilter { $Name -eq 'MachineKeysRotated' }
+        Should -Invoke iisreset.exe -Times 1
+    }
+    It 'includes applications under a site' {
+        Mock Get-WebApplication { [pscustomobject]@{ path = '/api'; applicationPool = 'NetPool'; PhysicalPath = '/inetpub/api' } }
+        Update-MachineKeys | Should -Be 2
+        $script:Written.Keys | Should -Contain 'IIS:\Sites\Web\api|validationKey'
+    }
+    It 'skips app pools without a managed runtime and reports zero' {
+        $script:Sites[0].applicationPool = 'NoManaged'
+        Update-MachineKeys | Should -Be 0
+        Should -Invoke Set-ItemProperty -Times 0
+        Should -Invoke iisreset.exe -Times 0
+    }
+    It 'skips Exchange and SharePoint' {
+        $script:Sites[0].physicalPath = 'C:\Program Files\Microsoft\Exchange Server\V15\FrontEnd\HttpProxy\owa'
+        Update-MachineKeys | Should -Be 0
+        Should -Invoke Set-WebConfigurationProperty -Times 0
+    }
+    It 'does not restart IIS with -NoIisReset' {
+        $NoIisReset = $true
+        Update-MachineKeys | Should -Be 1
+        Should -Invoke iisreset.exe -Times 0
+    }
+    It 'counts but changes nothing with -WhatIf' {
+        Update-MachineKeys -WhatIf | Should -Be 1
+        Should -Invoke Set-WebConfigurationProperty -Times 0
+        Should -Invoke Set-ItemProperty -Times 0
+        Should -Invoke iisreset.exe -Times 0
+    }
+    It 'throws when the written key does not read back' {
+        Mock Get-WebConfigurationProperty { [pscustomobject]@{ Value = 'OLD' } }
+        { Update-MachineKeys } | Should -Throw '*Verification failed*'
+    }
+}
+
+Describe 'Main flow' {
+    BeforeAll {
+        # Complete-Run exits; record the first call and stop instead
+        Mock Complete-Run {
+            $script:Runs.Add([pscustomobject]@{ Status = $Status; Code = $Code })
+            throw 'COMPLETE-RUN'
+        }
+        Mock Get-ItemProperty {
+            [pscustomobject]@{ CurrentBuildNumber = "$($Srv.Build)"; UBR = $Srv.Ubr; InstallationType = $Srv.Type; ProductName = $Srv.Product }
+        } -ParameterFilter { $Path -like '*Windows NT\CurrentVersion' }
+        Mock Get-ItemProperty { [pscustomobject]@{ Release = $Srv.Release } } -ParameterFilter { $Path -like '*NDP\v4\Full' }
+        Mock Get-ItemProperty { [pscustomobject]@{ MachineKeysRotated = $Srv.Rotated } } -ParameterFilter { $Path -like '*ServerPatching' }
+        Mock Get-Service { if ($Srv.IIS) { [pscustomobject]@{ Name = 'W3SVC' } } }
+        Mock Get-HotFix { if ($Srv.HotFixes -contains $Id) { [pscustomobject]@{ HotFixID = $Id } } }
+        Mock Get-SystemWebVersion { if ($Srv.Web) { [version]$Srv.Web } }
+        Mock Get-Process { if ($Srv.WusaRunning) { [pscustomobject]@{ Name = 'wusa' } } } -ParameterFilter { $Name -eq 'wusa' }
+        Mock Test-ServicingBusy { $Srv.Busy }
+        Mock Test-RebootPending { $Srv.RebootPending }
+        Mock Get-PSDrive { [pscustomobject]@{ Free = $Srv.FreeGB * 1GB } }
+        Mock Install-CatalogPackage {
+            if ($Srv.Fail -contains $Kb) { throw "download failed for $Kb" }
+            $Srv.Installed.Add($Kb)
+        }
+        Mock Update-MachineKeys { $Srv.Rotatable }
+        Mock Write-Step { }
+        Mock Write-Warning { }
+
+        function Invoke-Run {
+            $script:Runs = [System.Collections.Generic.List[object]]::new()
+            try { Invoke-Main } catch { if ("$_" -ne 'COMPLETE-RUN') { throw } }
+            $script:Runs[0]
+        }
+        function New-Server {
+            param($Build = 17763, $Ubr = 9487, $Release = 528040, $Web = '4.8.4700.0')
+            @{
+                Build = $Build; Ubr = $Ubr; Type = 'Server'; Product = 'Windows Server'
+                Release = $Release; Web = $Web; IIS = $true; HotFixes = @(); Fail = @()
+                WusaRunning = $false; Busy = $false; RebootPending = $false; FreeGB = 50
+                Rotated = $null; Rotatable = 2
+                Installed = [System.Collections.Generic.List[string]]::new()
+            }
+        }
+    }
+
+    BeforeEach {
+        $env:SystemDrive = 'C:'
+        $WorkDir = Join-Path $TestDrive 'work'
+        $RotateKeys = $false; $Force = $false; $IncludeNonIIS = $false
+        $WhatIfPreference = $false
+    }
+
+    Context 'Skips' {
+        It 'skips 2012 R2 and says to isolate or migrate' {
+            $Srv = New-Server -Build 9600
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'SKIPPED: unsupported OS*isolate or migrate*'
+            $r.Code | Should -Be 0
+        }
+        It 'skips client Windows' {
+            $Srv = New-Server; $Srv.Type = 'Client'
+            (Invoke-Run).Status | Should -BeLike 'SKIPPED: unsupported OS*'
+        }
+        It 'skips a server without IIS' {
+            $Srv = New-Server; $Srv.IIS = $false
+            (Invoke-Run).Status | Should -Be 'SKIPPED: no IIS'
+        }
+        It 'patches a server without IIS with -IncludeNonIIS' {
+            $Srv = New-Server; $Srv.IIS = $false
+            $IncludeNonIIS = $true
+            (Invoke-Run).Status | Should -BeLike 'REBOOT REQUIRED*'
+        }
+    }
+
+    Context 'Queue per OS and .NET release' {
+        It '<Name> queues <Expected>' -ForEach @(
+            @{ Name = '2016, .NET 4.8';   Build = 14393; Ubr = 9000;  Release = 528040; Expected = 'KB5134638', 'KB5143581', 'KB5137295' }
+            @{ Name = '2016, .NET 4.7.2'; Build = 14393; Ubr = 9000;  Release = 461808; Expected = 'KB5134638', 'KB5143581' }
+            @{ Name = '2019, .NET 4.7.2'; Build = 17763; Ubr = 9487;  Release = 461808; Expected = 'KB5143582', 'KB5137290' }
+            @{ Name = '2019, .NET 4.8';   Build = 17763; Ubr = 9487;  Release = 528040; Expected = 'KB5143582', 'KB5137289' }
+            @{ Name = '2022, .NET 4.8';   Build = 20348; Ubr = 5870;  Release = 528449; Expected = 'KB5143584', 'KB5137287' }
+            @{ Name = '2022, .NET 4.8.1'; Build = 20348; Ubr = 5870;  Release = 533320; Expected = 'KB5143584', 'KB5137284' }
+            @{ Name = '2025, .NET 4.8.1'; Build = 26100; Ubr = 30000; Release = 533509; Expected = 'KB5143580', 'KB5137282' }
+        ) {
+            $Srv = New-Server -Build $Build -Ubr $Ubr -Release $Release -Web '4.7.0.0'
+            $r = Invoke-Run
+            $Srv.Installed | Should -Be $Expected
+            $r.Status | Should -Be "REBOOT REQUIRED: installed $($Expected -join ', '); run again after restart"
+            $r.Code | Should -Be 0
+        }
+        It 'treats the 2025 hotpatch build as patched' {
+            $Srv = New-Server -Build 26100 -Ubr 33922 -Release 533509 -Web '4.8.9366.0'
+            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
+            $Srv.Installed.Count | Should -Be 0
+        }
+        It 'skips the SSU when it is already installed' {
+            $Srv = New-Server -Build 14393 -Ubr 9000; $Srv.HotFixes = @('KB5134638')
+            $null = Invoke-Run
+            $Srv.Installed | Should -Not -Contain 'KB5134638'
+        }
+        It 'skips updates that are installed but not yet active' {
+            $Srv = New-Server; $Srv.HotFixes = @('KB5143582', 'KB5137289'); $Srv.RebootPending = $true
+            (Invoke-Run).Status | Should -Be 'REBOOT PENDING: restart, then run again'
+            $Srv.Installed.Count | Should -Be 0
+        }
+    }
+
+    Context 'Checks before installing' {
+        It 'fails when wusa is already running' {
+            $Srv = New-Server; $Srv.WusaRunning = $true
+            $r = Invoke-Run
+            $r.Status | Should -Be 'FAILED: wusa already running'
+            $r.Code | Should -Be 1
+        }
+        It 'fails when servicing is busy' {
+            $Srv = New-Server; $Srv.Busy = $true
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'FAILED: servicing in progress*'
+            $r.Code | Should -Be 1
+        }
+        It 'stops with exit 0 when a restart is pending' {
+            $Srv = New-Server; $Srv.RebootPending = $true
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'REBOOT PENDING: restart before installing*'
+            $r.Code | Should -Be 0
+            $Srv.Installed.Count | Should -Be 0
+        }
+        It 'fails with less than 10 GB free' {
+            $Srv = New-Server; $Srv.FreeGB = 4
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'FAILED: only 4*GB free'
+            $r.Code | Should -Be 1
+        }
+    }
+
+    Context 'Installing' {
+        It 'reports WHATIF and exit 0 with -WhatIf' {
+            $Srv = New-Server
+            $WhatIfPreference = $true
+            $r = Invoke-Run
+            $r.Status | Should -Be 'WHATIF: would install KB5143582, KB5137289'
+            $r.Code | Should -Be 0
+        }
+        It 'continues when the SSU fails' {
+            $Srv = New-Server -Build 14393 -Ubr 9000; $Srv.Fail = @('KB5134638')
+            (Invoke-Run).Status | Should -BeLike 'REBOOT REQUIRED: installed KB5143581, KB5137295;*'
+        }
+        It 'notes a later failure after an earlier install' {
+            $Srv = New-Server; $Srv.Fail = @('KB5137289')
+            (Invoke-Run).Status | Should -Be 'REBOOT REQUIRED: installed KB5143582; KB5137289 not installed, run again after restart'
+        }
+        It 'fails when the first update fails' {
+            $Srv = New-Server; $Srv.Fail = @('KB5143582')
+            $r = Invoke-Run
+            $r.Status | Should -Be 'FAILED: download failed for KB5143582'
+            $r.Code | Should -Be 1
+        }
+    }
+
+    Context 'Patched server' {
+        BeforeEach { $Srv = New-Server -Ubr 9625 -Web '4.8.4813.0' }
+
+        It 'reports OK without -RotateKeys' {
+            $r = Invoke-Run
+            $r.Status | Should -Be 'OK: patched (build 17763.9625, System.Web 4.8.4813.0)'
+            $r.Code | Should -Be 0
+            Should -Invoke Update-MachineKeys -Times 0
+        }
+        It 'fails when System.Web is still old although the update is installed' {
+            $Srv.Web = '4.8.4700.0'; $Srv.HotFixes = @('KB5137289')
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'FAILED: System.Web 4.8.4700.0 is below 4.8.4813.0*'
+            $r.Code | Should -Be 1
+        }
+        It 'rotates keys with -RotateKeys' {
+            $RotateKeys = $true
+            (Invoke-Run).Status | Should -Be 'OK: patched, machine keys rotated for 2 site(s)/app(s)'
+        }
+        It 'does not rotate twice without -Force' {
+            $RotateKeys = $true; $Srv.Rotated = '2026-12-15T12:07:00'
+            (Invoke-Run).Status | Should -BeLike 'OK: patched, keys already rotated 2026-12-15T12:07:00*'
+            Should -Invoke Update-MachineKeys -Times 0
+        }
+        It 'rotates again with -Force' {
+            $RotateKeys = $true; $Force = $true; $Srv.Rotated = '2026-12-15T12:07:00'
+            (Invoke-Run).Status | Should -BeLike 'OK: patched, machine keys rotated*'
+        }
+        It 'does not report zero rotated sites as rotated' {
+            $RotateKeys = $true; $Srv.Rotatable = 0
+            (Invoke-Run).Status | Should -BeLike 'OK: patched, no site uses a managed*'
+        }
+        It 'reports WHATIF for rotation with -WhatIf' {
+            $RotateKeys = $true; $WhatIfPreference = $true
+            (Invoke-Run).Status | Should -Be 'WHATIF: would rotate machine keys for 2 site(s)/app(s)'
+        }
+    }
+}
+
+Describe 'Complete-Run (separate process, it calls exit)' {
+    BeforeAll {
+        function Invoke-CompleteRun {
+            param([string]$Status, [int]$Code, [switch]$WhatIf, [switch]$NinjaFails)
+            $out = Join-Path $TestDrive 'field.txt'
+            Remove-Item $out -ErrorAction SilentlyContinue
+            $ninja = if ($NinjaFails) { 'Write-Error "field not found"' } else { "Set-Content -LiteralPath '$out' -Value `$args[1]" }
+            $cmd = @"
+`$env:COMPUTERNAME = 'SRV01'
+. '$ScriptPath' -CustomField testField
+function Ninja-Property-Set { $ninja }
+`$WhatIfPreference = `$$([bool]$WhatIf)
+Complete-Run '$Status' $Code
+"@
+            $stdout = & pwsh -NoProfile -NonInteractive -Command $cmd 2>&1
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE
+                Output   = ($stdout | Out-String)
+                Field    = if (Test-Path $out) { Get-Content $out -Raw } else { $null }
+            }
+        }
+    }
+
+    It 'prints the result line and exits with the code' {
+        $r = Invoke-CompleteRun 'FAILED: test' 1
+        $r.ExitCode | Should -Be 1
+        $r.Output | Should -Match 'FAILED: test \| SRV01 \| \d\d:\d\d:\d\d'
+    }
+    It 'writes a dated line to the custom field' {
+        $r = Invoke-CompleteRun 'OK: test' 0
+        $r.ExitCode | Should -Be 0
+        $r.Field | Should -Match '^\d{4}-\d\d-\d\d \d\d:\d\d OK: test \| SRV01 \| '
+    }
+    It 'writes the custom field during -WhatIf' {
+        $r = Invoke-CompleteRun 'WHATIF: test' 0 -WhatIf
+        $r.Field | Should -Match 'WHATIF: test'
+    }
+    It 'warns and keeps the exit code when the field cannot be written' {
+        $r = Invoke-CompleteRun 'OK: test' 0 -NinjaFails
+        $r.ExitCode | Should -Be 0
+        $r.Output | Should -Match 'Could not set custom field testField'
+    }
+}
