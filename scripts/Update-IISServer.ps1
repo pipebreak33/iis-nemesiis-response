@@ -88,27 +88,34 @@ function New-HexKey {
     -join ($buffer | ForEach-Object { $_.ToString('X2') })
 }
 
+function Write-Step([string]$Message) {
+    Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Message) -ForegroundColor Cyan
+}
+
 function Install-CatalogPackage {
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$Kb)
 
-    # Find the server x64 package in the catalog
+    Write-Step "$Kb : searching Update Catalog"
     $search = Invoke-WebRequest -UseBasicParsing -Headers @{ 'Accept-Language' = 'en-US' } `
         -Uri "https://www.catalog.update.microsoft.com/Search.aspx?q=$Kb"
     $rows = [regex]::Matches($search.Content, '(?s)<a id=[''"]([0-9a-f-]{36})_link[''"][^>]*>(.*?)</a>')
     $row = $rows | Where-Object { $_.Groups[2].Value -match 'server.*x64' } | Select-Object -First 1
     if (-not $row) { throw "$Kb not found in catalog" }
     $id = $row.Groups[1].Value
+    Write-Verbose "$Kb : update id $id"
 
     $body = @{ updateIDs = "[{`"size`":0,`"languages`":`"`",`"uidInfo`":`"$id`",`"updateID`":`"$id`"}]" }
     $dialog = Invoke-WebRequest -UseBasicParsing -Method Post -Body $body `
         -Uri 'https://www.catalog.update.microsoft.com/DownloadDialog.aspx'
     # Some versions list prerequisite (checkpoint) packages as well
-    $urls = @([regex]::Matches($dialog.Content, 'https?://[^''"]+\.msu') | ForEach-Object Value | Sort-Object -Unique)
+    $urls = @([regex]::Matches($dialog.Content, 'https?://[^''"]+\.msu') | ForEach-Object { $_.Value } | Sort-Object -Unique)
     if (-not ($urls -match $Kb)) { throw "no download link for $Kb" }
 
+    Write-Verbose "$Kb : $($urls -join ', ')"
     if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Download and install $Kb")) { return }
 
+    Write-Step "$Kb : downloading"
     $folder = Join-Path $WorkDir $Kb
     New-Item $folder -ItemType Directory -Force | Out-Null
     foreach ($url in $urls) {
@@ -117,6 +124,7 @@ function Install-CatalogPackage {
         if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw "invalid signature on $file" }
     }
 
+    Write-Step "$Kb : installing (can take 20-60 min, no output until done)"
     $package = Get-ChildItem $folder -Filter "*$($Kb.ToLower())*.msu" | Select-Object -First 1
     # Server 2025 needs DISM for checkpoint updates; older DISM cannot add .msu online
     if ([Environment]::OSVersion.Version.Build -ge 26100) {
@@ -125,7 +133,9 @@ function Install-CatalogPackage {
     else {
         $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
         # 0 = done, 3010 = reboot required, 2359302 = already installed
+        Write-Verbose "$Kb : wusa exit code $($run.ExitCode)"
         if ($run.ExitCode -eq -2145124329) {
+            Write-Step "$Kb : wusa says not applicable, falling back to DISM"
             # wusa can report "not applicable" although DISM accepts the cab
             $cabDir = Join-Path $folder 'cab'
             New-Item $cabDir -ItemType Directory -Force | Out-Null
@@ -144,7 +154,7 @@ function Update-MachineKeys {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
-    try { Import-Module WebAdministration } catch { throw 'WebAdministration module not available' }
+    try { Import-Module WebAdministration -WhatIf:$false } catch { throw 'WebAdministration module not available' }
 
     $targets = New-Object System.Collections.Generic.List[object]
     foreach ($site in Get-Website) {
@@ -238,6 +248,7 @@ try {
     }
     if (-not $netFixed -and $netKb -and -not (Get-HotFix -Id $netKb -ErrorAction SilentlyContinue)) { $queue.Add($netKb) }
 
+    Write-Step "Build $build.$ubr, System.Web $webVersion, queue: $(if ($queue.Count) { $queue -join ', ' } else { 'nothing' })"
     if ($queue.Count -gt 0) {
         if (Get-Process wusa -ErrorAction SilentlyContinue) { Complete-Run 'FAILED: wusa already running' 1 }
         $freeGB = (Get-PSDrive -Name $env:SystemDrive.Substring(0,1)).Free / 1GB
@@ -249,6 +260,7 @@ try {
             try {
                 Install-CatalogPackage $item
                 $installed += $item
+                Write-Step "$item : done"
             }
             catch {
                 if ($item -eq $target.Ssu) { Write-Warning "$item not installed ($($_.Exception.Message)), continuing" }
@@ -272,6 +284,7 @@ try {
     $previous = (Get-ItemProperty $MarkerKey -Name MachineKeysRotated -ErrorAction SilentlyContinue).MachineKeysRotated
     if ($previous -and -not $Force) { Complete-Run "OK: patched, keys already rotated $previous (use -Force to repeat)" }
 
+    Write-Step 'Rotating ASP.NET machine keys'
     $count = Update-MachineKeys
     if ($WhatIfPreference) { Complete-Run "WHATIF: would rotate machine keys for $count site(s)/app(s)" }
     Complete-Run "OK: patched, machine keys rotated for $count site(s)/app(s)"
