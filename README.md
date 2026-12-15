@@ -183,6 +183,28 @@ since 2026-11-01, and the RD Web pages modified during patching were
 hash-identical to the `WinSxS` originals. This is absence of evidence, not proof
 that the host was never compromised.
 
+### 3.4 Effects of rotating the machine keys
+
+Rotation invalidates everything signed or encrypted with the old keys. For most
+applications this means users are signed out and sign in again. Forms that were
+open during the rotation can fail on submit with a ViewState MAC error until the
+page is reloaded. The accompanying `iisreset` causes an outage of a few seconds.
+
+Three cases need attention before rotating:
+
+- **Web farms and load balancers.** All nodes must share the same keys. Rotating
+  one node breaks sessions that land on another. Rotate all nodes together or set
+  a common key pair.
+- **Data encrypted with the machine key.** Stored values that the application
+  encrypted with `machineKey` (for example Membership passwords in encrypted
+  format or custom tokens) cannot be decrypted afterwards. Rare, but check
+  custom and legacy applications.
+- **Fixed keys required by the application.** Vendor products or integrations
+  that depend on a specific key will stop validating tokens.
+
+Rollback: restore the `web.config` backup written to the backup directory and run
+`iisreset /restart`. Run rotation outside working hours.
+
 ## 4. The script
 
 [`scripts/Update-IISServer.ps1`](scripts/Update-IISServer.ps1) merges what the
@@ -247,7 +269,8 @@ Keys are never printed, only a four-byte fingerprint.
 1. Verify by build number, not by the installer's exit code.
 2. Budget about one hour per Server 2016 host and run hosts in parallel.
 3. Patch, restart, confirm, then rotate keys — never the reverse.
-4. Keep the investigation in a separate ticket from the remediation.
+4. Before rotating, check for web farms and for data encrypted with the machine key (section 3.4).
+5. Keep the investigation in a separate ticket from the remediation.
 
 ## Repository layout
 
