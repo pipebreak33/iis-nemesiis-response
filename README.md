@@ -87,22 +87,32 @@ An exit code of 0 does not mean the host is finished. Read the result line: only
 | Server 2025 | KB5143580 (hotpatch KB5143588) | 26100.34034 (hotpatch 26100.33922) |
 
 **Server 2012 and 2012 R2.** Microsoft lists no update for either release, and
-the vendor has not said whether they are affected; paid security updates for
+neither appears among the affected platforms in Microsoft's CVE record; the vendor
+has not said whether they are affected. Paid security updates for
 2012 R2 ended in October 2026. The script skips them (`SKIPPED: unsupported OS`).
 Treat internet-facing IIS on these hosts as unpatchable: isolate it behind a
 firewall, VPN or reverse proxy, or migrate. Third-party micropatches exist but
 were not evaluated here.
 
-On Server 2016 with .NET 4.6.2–4.7.2 the .NET fix ships in the December cumulative
-update itself; with .NET 4.8 it is a separate update, KB5137295
-([Field Effect][fieldeffect]). The fixed `System.Web.dll` versions (4.7.4152.0,
-4.8.4813.0, 4.8.9366.0) and the per-OS .NET KB table used by the script come from
-a single secondary source ([computingforgeeks][cfg]). **Check them against
-Microsoft's update guide before relying on them.** One check was possible:
-[KB5139776](https://support.microsoft.com/kb/5139776) is the combined .NET
-Framework update for Server 2022 and lists KB5137287 and KB5137284, matching the
-table. For Server 2019 a secondary source names KB5139772 as the combined update
-(not verified against Microsoft).
+The .NET Framework updates below are checked against Microsoft's
+[December 2026 .NET Framework release notes][netnotes]. The fixed `System.Web.dll`
+versions are checked against Microsoft's [CVE record][cverecord]: 4.7.4152.0 for
+.NET 4.6.2–4.7.2, 4.8.4813.0 for 4.8 and 4.8.9366.0 for 4.8.1.
+
+| OS | Combined update | .NET 4.6.2–4.7.2 | .NET 4.8 | .NET 4.8.1 |
+|---|---|---|---|---|
+| Server 2016 | – | KB5134786 (the OS cumulative update) | KB5137295 | – |
+| Server 2019 | KB5139772 | KB5137290 | KB5137289 | – |
+| Server 2022 | KB5139776 | – | KB5137287 | KB5137284 |
+| Server 2025 | – | – | – | KB5137282 |
+
+On Server 2016 the .NET 4.6.2–4.7.2 fix is part of the December 8 cumulative
+update, KB5134786, which the out-of-band IIS update KB5143581 supersedes, so the
+script queues no separate .NET update there ([Microsoft][msdefender]). The
+combined updates only decide what Windows Update offers and are never listed as
+installed; the script installs the per-version update. .NET 3.5 is also
+affected and fixed by the same updates, but the script only checks the 4.x
+`System.Web.dll`.
 
 ## 2. Methods
 
@@ -353,6 +363,9 @@ The script runs as System from an RMM automation. In NinjaOne:
 [talos]: https://blog.talosintelligence.com/cve-2026-142748-nemesiis-exploitation/
 [fieldeffect]: https://fieldeffect.com/blog/mass-exploitation-nemesiis-cve-2026-142748
 [cfg]: https://computingforgeeks.com/nemesiis-cve-2026-142748/
+[netnotes]: https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update
+[cverecord]: https://www.cve.org/CVERecord?id=CVE-2026-142748
+[msdefender]: https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/
 
 1. Microsoft Security Response Center — [customer guidance for CVE-2026-105519][msrc]
 2. Huntress — [exploitation of NemesIIS][huntress]
