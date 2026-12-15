@@ -56,8 +56,10 @@ function Complete-Run {
     param([string]$Status, [int]$Code = 0)
     $line = '{0} | {1} | {2:hh\:mm\:ss}' -f $Status, $env:COMPUTERNAME, $Stopwatch.Elapsed
     Write-Output $line
-    if ($CustomField -and -not $WhatIfPreference) {
+    if ($CustomField) {
+        # Dry runs are written too; their status line starts with WHATIF:
         # Ninja-Property-Set writes a non-terminating error, so capture it instead of relying on catch
+        $WhatIfPreference = $false
         $result = Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) 2>&1
         if ($result) { Write-Warning "Could not set custom field ${CustomField}: $result" }
     }
