@@ -61,10 +61,12 @@ Run elevated. Test on one host first. See [Limitations](#5-limitations).
 |---|---|
 | `OK:` | Patched (and keys rotated if requested) |
 | `REBOOT REQUIRED:` | Packages installed; restart, then run again |
-| `REBOOT PENDING:` | A restart is already waiting |
-| `SKIPPED:` | No IIS, or unsupported OS build |
+| `REBOOT PENDING:` | A restart is already waiting; exit 0 |
+| `SKIPPED:` | No IIS (unless `-IncludeNonIIS`), or unsupported OS build, including Server 2012 and 2012 R2 |
 | `WHATIF:` | Dry-run result |
 | `FAILED:` | See the message; exit code 1 |
+
+An exit code of 0 does not mean the host is finished. Read the result line: only `OK:` means patched.
 
 ## 1. Background
 
@@ -84,12 +86,23 @@ Run elevated. Test on one host first. See [Limitations](#5-limitations).
 | Server 2022 | KB5143584 | 20348.6019 |
 | Server 2025 | KB5143580 (hotpatch KB5143588) | 26100.34034 (hotpatch 26100.33922) |
 
+**Server 2012 and 2012 R2.** Microsoft lists no update for either release, and
+the vendor has not said whether they are affected; paid security updates for
+2012 R2 ended in October 2026. The script skips them (`SKIPPED: unsupported OS`).
+Treat internet-facing IIS on these hosts as unpatchable: isolate it behind a
+firewall, VPN or reverse proxy, or migrate. Third-party micropatches exist but
+were not evaluated here.
+
 On Server 2016 with .NET 4.6.2–4.7.2 the .NET fix ships in the December cumulative
 update itself; with .NET 4.8 it is a separate update, KB5137295
 ([Field Effect][fieldeffect]). The fixed `System.Web.dll` versions (4.7.4152.0,
 4.8.4813.0, 4.8.9366.0) and the per-OS .NET KB table used by the script come from
 a single secondary source ([computingforgeeks][cfg]). **Check them against
-Microsoft's update guide before relying on them.**
+Microsoft's update guide before relying on them.** One check was possible:
+[KB5139776](https://support.microsoft.com/kb/5139776) is the combined .NET
+Framework update for Server 2022 and lists KB5137287 and KB5137284, matching the
+table. For Server 2019 a secondary source names KB5139772 as the combined update
+(not verified against Microsoft).
 
 ## 2. Methods
 
@@ -216,6 +229,20 @@ Three cases need attention before rotating:
 Rollback: restore the `web.config` backup written to the backup directory and run
 `iisreset /restart`. Run rotation outside working hours.
 
+### 3.6 Login failures after patching are not always the patch
+
+After patching and key rotation, users of an RD Gateway host could not connect.
+The Gateway service ran and the web side looked healthy, but connections never
+passed authorization. The cause was a broken secure channel between the host and
+the domain (`Test-ComputerSecureChannel` returned `False`, `nltest /sc_verify`
+returned `ERROR_ACCESS_DENIED`), unrelated to the update. Gateway registration in
+Active Directory had failed (event 402), and the NETLOGON and Group Policy logs
+showed the same fault from about an hour earlier. The channel was repaired with
+`Test-ComputerSecureChannel -Repair` and a domain account with the right to reset
+computer accounts; after a Gateway restart, registration succeeded (event 401).
+A local administrator account cannot do this. The cause of the break is unknown.
+Check the secure channel before rolling back keys or patches.
+
 ## 4. The script
 
 [`scripts/Update-IISServer.ps1`](scripts/Update-IISServer.ps1) merges what the
@@ -268,6 +295,23 @@ ends with `OK: patched, no site uses a managed (ASP.NET) app pool, nothing to ro
 | `-CustomField` | NinjaOne text field that receives the result line |
 | `-WhatIf` | Dry run |
 
+### 4.1 Running via an RMM
+
+The script runs as System from an RMM automation. In NinjaOne:
+
+- Add it to the script library (PowerShell, Windows, run as System). Parameters
+  are strings; add presets instead of editing the script, for example
+  `-IncludeNonIIS -RotateKeys -CustomField <field>` for live runs and the same
+  with `-WhatIf` for dry runs.
+- `-CustomField` writes `date | status | host | run time` to a device text field
+  through `Ninja-Property-Set`. The field needs Automation permission to write.
+  Dry runs are written too (their line starts with `WHATIF:`).
+- `SKIPPED:` and `REBOOT ...` exit with 0 and show as success in the platform.
+  Read the result line, not the job status.
+- Run one instance per host. A second start while `wusa` is installing returns
+  `FAILED: wusa already running`, and the platform's own patch policy can collide
+  with manual installs. Wait for `REBOOT REQUIRED:`, restart, then run again.
+
 ## 5. Limitations
 
 - n = 3 hosts, one environment, no control group.
@@ -279,6 +323,7 @@ ends with `OK: patched, no site uses a managed (ASP.NET) app pool, nothing to ro
   managed applications on the host.
 - Rotation is not an intrusion investigation. If code execution is suspected,
   treat the host as compromised ([Talos][talos]).
+- Server 2012 and 2012 R2 are not handled: no Microsoft update is listed for them.
 - The reason for the `wusa` failure on Server 2016 is unexplained.
 
 ## 6. Recommendations
@@ -288,6 +333,7 @@ ends with `OK: patched, no site uses a managed (ASP.NET) app pool, nothing to ro
 3. Patch, restart, confirm, then rotate keys — never the reverse.
 4. Before rotating, check for web farms and for data encrypted with the machine key (section 3.5).
 5. Keep the investigation in a separate ticket from the remediation.
+6. Run one instance per host, and restart before the next run.
 
 ## Repository layout
 
