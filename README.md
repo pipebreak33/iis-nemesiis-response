@@ -128,7 +128,7 @@ Microsoft's update guide before relying on them.**
 
 ### 3.2 Observations from running the combined script
 
-The script was exercised end to end on one Server 2019 host (IIS update already
+The script was exercised end to end on two Server 2019 hosts (IIS update already
 installed, .NET update missing): `-WhatIf`, install, restart, verification and
 rotation across six sites and applications completed, ending with
 `OK: patched, machine keys rotated for 6 site(s)/app(s)`. The runs also exposed
@@ -155,6 +155,14 @@ five defects, all fixed in the repository:
    (CPU use over five seconds; an idle `TiWorker` lingers and must not block),
    and falls back to DISM on `0x80240016` as it already did for
    `0x80240017`.
+
+A second Server 2019 host (RDS with RD Web Access and RD Gateway) went through
+the same path after the installation had been completed by an earlier version of
+the script: the final run verified build and `System.Web`, then rotated keys for
+seven sites and applications (web root, RD Web and its `Pages`, `Feed` and
+`FeedLogin` applications, and the two RPC applications) in 40 seconds,
+ending with `OK: patched, machine keys rotated for 7 site(s)/app(s)`. The same
+key pair was written everywhere.
 
 An unrelated finding: the endpoint-management platform's own patch policy ran
 on one host at the same time as the manual installation and produced
@@ -224,7 +232,7 @@ Keys are never printed, only a four-byte fingerprint.
 ## 5. Limitations
 
 - n = 3 hosts, one environment, no control group.
-- The combined script has been run end to end on **one** Server 2019 host. Its
+- The combined script has been run end to end on **two** Server 2019 hosts. Its
   predecessors (separate patch scripts and one-liners for key rotation) were used
   on the Server 2016 hosts. The 2016, 2022 and 2025 paths of the combined script,
   and the .NET table for 2022 and 2025, are untested. Use `-WhatIf` first.
