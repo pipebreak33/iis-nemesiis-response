@@ -183,7 +183,18 @@ since 2026-11-01, and the RD Web pages modified during patching were
 hash-identical to the `WinSxS` originals. This is absence of evidence, not proof
 that the host was never compromised.
 
-### 3.4 Effects of rotating the machine keys
+### 3.4 Bulk run across the fleet
+
+The script was also started from the RMM platform on several hosts at once. Hosts
+without IIS returned `SKIPPED: no IIS | <host> | 00:00:00`, which the platform
+records as a success because the exit code is 0. At least one of them was also
+missing the .NET Framework update, so a skip is not a clean bill of health: the
+default IIS check hides a missing .NET update on non-IIS hosts. Running with
+`-IncludeNonIIS` removes the check; the OS and .NET updates are then evaluated
+like on any other host, and key rotation is skipped when no managed site exists.
+Read the result line, not the job status, and treat `SKIPPED` as "not evaluated".
+
+### 3.5 Effects of rotating the machine keys
 
 Rotation invalidates everything signed or encrypted with the old keys. For most
 applications this means users are signed out and sign in again. Forms that were
@@ -275,7 +286,7 @@ ends with `OK: patched, no site uses a managed (ASP.NET) app pool, nothing to ro
 1. Verify by build number, not by the installer's exit code.
 2. Budget about one hour per Server 2016 host and run hosts in parallel.
 3. Patch, restart, confirm, then rotate keys — never the reverse.
-4. Before rotating, check for web farms and for data encrypted with the machine key (section 3.4).
+4. Before rotating, check for web farms and for data encrypted with the machine key (section 3.5).
 5. Keep the investigation in a separate ticket from the remediation.
 
 ## Repository layout
