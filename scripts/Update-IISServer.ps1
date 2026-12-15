@@ -50,12 +50,16 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $MarkerKey = 'HKLM:\SOFTWARE\ServerPatching'
+$Stopwatch = [Diagnostics.Stopwatch]::StartNew()
 
 function Complete-Run {
     param([string]$Status, [int]$Code = 0)
-    $line = "$Status | $env:COMPUTERNAME"
+    $line = '{0} | {1} | {2:hh\:mm\:ss}' -f $Status, $env:COMPUTERNAME, $Stopwatch.Elapsed
     Write-Output $line
-    if ($CustomField -and -not $WhatIfPreference) { Ninja-Property-Set $CustomField $line }
+    if ($CustomField -and -not $WhatIfPreference) {
+        try { Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) }
+        catch { Write-Warning "Could not set custom field ${CustomField}: $($_.Exception.Message)" }
+    }
     exit $Code
 }
 
