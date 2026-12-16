@@ -159,6 +159,19 @@ function Install-CatalogPackage {
         $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
         # 0 = done, 3010 = reboot required, 2359302 = already installed
         Write-Verbose "$Kb : wusa exit code $($run.ExitCode)"
+        # 14081 = 0x80073701 ERROR_SXS_ASSEMBLY_MISSING: the component store is damaged.
+        # Repair it with DISM once and try again.
+        if ($run.ExitCode -in 14081, -2147010815) {
+            Write-Step "$Kb : component store damaged (0x80073701), running DISM RestoreHealth (can take 10-30 min)"
+            & dism.exe /Online /Cleanup-Image /RestoreHealth | Out-Host
+            if ($LASTEXITCODE -notin 0, 3010) {
+                throw "component store repair failed (DISM exit code $LASTEXITCODE); run DISM /RestoreHealth with a Windows ISO as /Source, or an in-place repair"
+            }
+            Write-Step "$Kb : component store repaired, retrying installation"
+            $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
+            Write-Verbose "$Kb : wusa exit code after repair $($run.ExitCode)"
+            if ($run.ExitCode -in 14081, -2147010815) { throw "$Kb : still 0x80073701 after DISM RestoreHealth, an in-place repair may be needed" }
+        }
         if ($run.ExitCode -in -2145124329, -2145124330) {
             Write-Step "$Kb : wusa refused (exit $($run.ExitCode)), falling back to DISM"
             # wusa can report "not applicable" although DISM accepts the cab

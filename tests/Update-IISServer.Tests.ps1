@@ -75,7 +75,11 @@ Describe 'Install-CatalogPackage' {
         Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid' } }
         Mock Get-ChildItem { [pscustomobject]@{ FullName = 'pkg.msu' } } -ParameterFilter { $Filter -like '*.msu' }
         Mock Get-ChildItem { [pscustomobject]@{ FullName = 'pkg.cab' } } -ParameterFilter { $Filter -like '*.cab' }
-        Mock Start-Process { [pscustomobject]@{ ExitCode = $script:WusaExit } }
+        $script:WusaQueue = New-Object System.Collections.Queue
+        Mock Start-Process {
+            $code = if ($script:WusaQueue.Count) { $script:WusaQueue.Dequeue() } else { $script:WusaExit }
+            [pscustomobject]@{ ExitCode = $code }
+        }
         Mock expand.exe { }
         Mock dism.exe { $global:LASTEXITCODE = $script:DismExit }
         Mock Write-Step { }
@@ -96,6 +100,24 @@ Describe 'Install-CatalogPackage' {
         $script:WusaExit = -2145124329
         $script:DismExit = 87
         { Install-CatalogPackage 'KB5143582' } | Should -Throw '*DISM exit code 87*'
+    }
+    It 'repairs the component store and retries when wusa returns <Code>' -ForEach @(@{ Code = 14081 }, @{ Code = -2147010815 }) {
+        $script:WusaQueue.Enqueue($Code)
+        $script:WusaExit = 0
+        { Install-CatalogPackage 'KB5143582' } | Should -Not -Throw
+        Should -Invoke dism.exe -Times 1 -ParameterFilter { $args -contains '/RestoreHealth' }
+        Should -Invoke Start-Process -Times 2
+    }
+    It 'throws when the component store repair fails' {
+        $script:WusaExit = 14081
+        $script:DismExit = 1726
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*component store repair failed*'
+        Should -Invoke Start-Process -Times 1
+    }
+    It 'throws when the error remains after the repair' {
+        $script:WusaExit = 14081
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*still 0x80073701*'
+        Should -Invoke Start-Process -Times 2
     }
     It 'throws a clear message on 0x80240009' {
         $script:WusaExit = -2145124343

@@ -280,7 +280,8 @@ flowchart TD
 1. Skips unsupported builds and, by default, hosts without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS.
 2. Computes what is missing from the OS build and `System.Web.dll` version.
 3. Downloads from Update Catalog, verifies Authenticode signatures, installs with
-   `wusa` and falls back to DISM on *not applicable*. Servicing stack first on
+   `wusa` and falls back to DISM on *not applicable*. If `wusa` fails with `0x80073701` (damaged
+   component store), it runs `DISM /RestoreHealth` once and retries. Servicing stack first on
    2016. Never restarts.
 4. With `-RotateKeys`, and only when patched with no restart pending, writes new
    explicit `machineKey` values to every managed IIS site and application
