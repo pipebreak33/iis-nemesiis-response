@@ -62,7 +62,10 @@ function Complete-Run {
         # terminating and change the exit code, so capture it here instead
         $WhatIfPreference = $false
         $ErrorActionPreference = 'Continue'
-        try { $result = Ninja-Property-Set $CustomField ('{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line) 2>&1 }
+        # Ninja text fields accept fewer than 200 characters
+        $value = '{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line
+        if ($value.Length -gt 199) { $value = $value.Substring(0, 196) + '...' }
+        try { $result = Ninja-Property-Set $CustomField $value 2>&1 }
         catch { $result = $_ }
         if ($result) { Write-Warning "Could not set custom field ${CustomField}: $result" }
     }
@@ -314,6 +317,8 @@ try {
     if (-not $netFixed) { Complete-Run "FAILED: System.Web $webVersion is below $expected, check the .NET Framework update" 1 }
 
     if (-not $RotateKeys) { Complete-Run "OK: patched (build $build.$ubr, System.Web $webVersion)" }
+
+    if (-not (Get-Service W3SVC -ErrorAction SilentlyContinue)) { Complete-Run 'OK: patched, no IIS on this server, nothing to rotate' }
 
     $previous = (Get-ItemProperty $MarkerKey -Name MachineKeysRotated -ErrorAction SilentlyContinue).MachineKeysRotated
     if ($previous -and -not $Force) { Complete-Run "OK: patched, keys already rotated $previous (use -Force to repeat)" }
