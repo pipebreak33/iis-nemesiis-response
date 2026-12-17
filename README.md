@@ -309,7 +309,12 @@ flowchart TD
 1. Skips unsupported builds and, by default, servers without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS. Clients always run, since the .NET flaw applies to every host.
 2. Computes what is missing from the OS build and `System.Web.dll` version.
 3. Downloads from Update Catalog, verifies Authenticode signatures, installs with
-   `wusa` and falls back to DISM on *not applicable*. If `wusa` fails with `0x80073701` (damaged
+   `wusa` and falls back to DISM on *not applicable*. It also falls back when `wusa` hangs:
+   on 2016 its applicability search through the Windows Update agent can stall with
+   nothing installing. After 20 minutes with servicing idle (no `TiWorker` or DISM,
+   `TrustedInstaller` stopped) the script stops that `wusa`, which is safe because
+   nothing is half-installed, and adds the `.cab` with DISM. A `wusa` with servicing
+   at work is never stopped. If `wusa` fails with `0x80073701` (damaged
    component store), it runs `DISM /RestoreHealth` once and retries. Servicing stack first on
    2016. Never restarts.
 4. With `-RotateKeys`, and only when patched with no restart pending, writes new
@@ -381,6 +386,9 @@ The script runs as System from an RMM automation. In NinjaOne:
 - The PowerShell 2.0 stop is covered by a parser test only and has not been run on a
   Server 2008 R2 host yet.
 - The reason for the `wusa` failure on Server 2016 is unexplained.
+- The hang fallback is covered by Pester tests. The manual version of it (stop the
+  idle `wusa`, add the `.cab` with DISM) was used on a 2016 host and worked; the
+  automatic path has not run on a host yet.
 
 ## 6. Recommendations
 

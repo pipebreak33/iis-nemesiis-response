@@ -78,7 +78,7 @@ Describe 'Install-CatalogPackage' {
         $script:WusaQueue = New-Object System.Collections.Queue
         Mock Start-Process {
             $code = if ($script:WusaQueue.Count) { $script:WusaQueue.Dequeue() } else { $script:WusaExit }
-            [pscustomobject]@{ ExitCode = $code }
+            [pscustomobject]@{ ExitCode = $code; HasExited = $true; Id = 42 }
         }
         Mock expand.exe { }
         Mock dism.exe { $global:LASTEXITCODE = $script:DismExit }
@@ -118,6 +118,27 @@ Describe 'Install-CatalogPackage' {
         $script:WusaExit = 14081
         { Install-CatalogPackage 'KB5143582' } | Should -Throw '*still 0x80073701*'
         Should -Invoke Start-Process -Times 2
+    }
+    It 'stops a wusa that hangs with servicing idle and falls back to DISM' {
+        Mock Start-Process { [pscustomobject]@{ ExitCode = $null; HasExited = $false; Id = 42 } }
+        Mock Start-Sleep { }
+        Mock Test-ServicingIdle { $true }
+        Mock Stop-Process { }
+        { Install-CatalogPackage 'KB5143582' } | Should -Not -Throw
+        Should -Invoke Stop-Process -Times 1 -ParameterFilter { $Id -eq 42 }
+        Should -Invoke dism.exe -Times 1 -ParameterFilter { $args -contains '/Add-Package' }
+        Should -Invoke Start-Sleep -Times 40
+    }
+    It 'keeps waiting while servicing works and never stops wusa' {
+        $script:Polls = 0
+        Mock Start-Process { $o = [pscustomobject]@{ ExitCode = 0; Id = 42 }
+            $o | Add-Member ScriptProperty HasExited { $script:Polls -ge 100 }; $o }
+        Mock Start-Sleep { $script:Polls++ }
+        Mock Test-ServicingIdle { $false }
+        Mock Stop-Process { }
+        { Install-CatalogPackage 'KB5143582' } | Should -Not -Throw
+        Should -Invoke Stop-Process -Times 0
+        Should -Invoke dism.exe -Times 0
     }
     It 'throws a clear message on 0x80240009' {
         $script:WusaExit = -2145124343

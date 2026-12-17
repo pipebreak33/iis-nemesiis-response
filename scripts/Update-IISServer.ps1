@@ -11,7 +11,7 @@
        Windows update, the .NET Framework update and, on 26H1, the separate
        .NET 3.5 update. Hotpatch builds count as patched. Packages come from Microsoft
        Update Catalog, signatures are verified, wusa is used first with DISM
-       as fallback. The server is never restarted by the script.
+       as fallback, also when wusa hangs for 20 minutes with servicing idle. The server is never restarted by the script.
     2. On a patched server with IIS, reports KEYS NOT ROTATED (exit 1) until the
        machine keys have been rotated on or after the day the update was
        installed. With -RotateKeys, and only when everything is installed and no restart
@@ -155,6 +155,34 @@ function Write-Step([string]$Message) {
     Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Message) -ForegroundColor Cyan
 }
 
+function Test-ServicingIdle {
+    # Nothing is being installed: no TiWorker or DISM, TrustedInstaller stopped
+    if (Get-Process TiWorker, dism, DismHost -ErrorAction SilentlyContinue) { return $false }
+    $ti = Get-Service TrustedInstaller -ErrorAction SilentlyContinue
+    return -not ($ti -and $ti.Status -eq 'Running')
+}
+
+function Invoke-Wusa {
+    # Runs wusa and waits for it. On 2016 wusa can hang in its applicability search
+    # through the Windows Update agent and never hand the package to the servicing
+    # engine. When servicing stays idle for $IdleMinutes while wusa is open, nothing
+    # is half-installed, so wusa is stopped and Hung is returned for the DISM fallback.
+    param([string]$Path, [int]$IdleMinutes = 20)
+    $p = Start-Process wusa.exe -ArgumentList "`"$Path`" /quiet /norestart" -PassThru
+    $null = $p.Handle   # keeps ExitCode readable after the process ends
+    $idlePolls = 0
+    while (-not $p.HasExited) {
+        Start-Sleep -Seconds 30
+        if ($p.HasExited) { break }
+        if (Test-ServicingIdle) { $idlePolls++ } else { $idlePolls = 0 }
+        if ($idlePolls -ge ($IdleMinutes * 2)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            return New-Object psobject -Property @{ ExitCode = $null; Hung = $true }
+        }
+    }
+    return New-Object psobject -Property @{ ExitCode = $p.ExitCode; Hung = $false }
+}
+
 function Install-CatalogPackage {
     [CmdletBinding(SupportsShouldProcess=$true)]
     param([string]$Kb, [string[]]$Product = @('server.*x64'))
@@ -199,7 +227,7 @@ function Install-CatalogPackage {
         Add-WindowsPackage -Online -PackagePath $package.FullName -NoRestart | Out-Null
     }
     else {
-        $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
+        $run = Invoke-Wusa $package.FullName
         # 0 = done, 3010 = reboot required, 2359302 = already installed
         Write-Verbose "$Kb : wusa exit code $($run.ExitCode)"
         # 14081 = 0x80073701 ERROR_SXS_ASSEMBLY_MISSING: the component store is damaged.
@@ -211,12 +239,13 @@ function Install-CatalogPackage {
                 throw "component store repair failed (DISM exit code $LASTEXITCODE); run DISM /RestoreHealth with a Windows ISO as /Source, or an in-place repair"
             }
             Write-Step "$Kb : component store repaired, retrying installation"
-            $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
+            $run = Invoke-Wusa $package.FullName
             Write-Verbose "$Kb : wusa exit code after repair $($run.ExitCode)"
             if (@(14081, -2147010815) -contains $run.ExitCode) { throw "$Kb : still 0x80073701 after DISM RestoreHealth, an in-place repair may be needed" }
         }
-        if (@(-2145124329, -2145124330) -contains $run.ExitCode) {
-            Write-Step "$Kb : wusa refused (exit $($run.ExitCode)), falling back to DISM"
+        if ($run.Hung -or @(-2145124329, -2145124330) -contains $run.ExitCode) {
+            if ($run.Hung) { Write-Step "$Kb : wusa hung with servicing idle (applicability search), stopped it, falling back to DISM" }
+            else { Write-Step "$Kb : wusa refused (exit $($run.ExitCode)), falling back to DISM" }
             # wusa can report "not applicable" although DISM accepts the cab
             $cabDir = Join-Path $folder 'cab'
             New-Item $cabDir -ItemType Directory -Force | Out-Null
