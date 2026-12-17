@@ -65,7 +65,7 @@ Run elevated. Test on one host first. See [Limitations](#5-limitations).
 | `REBOOT PENDING:` | A restart is already waiting; exit 0 |
 | `SKIPPED:` | Server without IIS (unless `-IncludeNonIIS`), or unsupported OS build, including Server 2012 and 2012 R2 and client releases out of servicing |
 | `WHATIF:` | Dry-run result |
-| `FAILED:` | See the message; exit code 1 |
+| `FAILED:` | See the message; exit code 1. Also Server 2008 R2 and older (PowerShell 2.0), which have no update |
 
 An exit code of 0 does not mean the host is finished. Read the result line: only `OK:` means patched.
 
@@ -106,6 +106,13 @@ has not said whether they are affected. Paid security updates for
 Treat internet-facing IIS on these hosts as unpatchable: isolate it behind a
 firewall, VPN or reverse proxy, or migrate. Third-party micropatches exist but
 were not evaluated here.
+
+**Server 2008 R2 and older (PowerShell 2.0).** No Microsoft update exists for these
+releases either. The script stops right after its parameters with
+`FAILED: unsupported OS (<product>, PowerShell 2.0), no Microsoft update listed, isolate or migrate`
+and exit code 1, so the job shows as failed. Earlier versions did not parse on
+PowerShell 2.0: the job failed with a parser error before any code ran, and the
+platform still reported it as successful. The same isolate-or-migrate advice applies.
 
 The .NET Framework updates below are checked against Microsoft's
 [December 2026 .NET Framework release notes][netnotes]. The fixed `System.Web.dll`
@@ -356,6 +363,8 @@ The script runs as System from an RMM automation. In NinjaOne:
 - Rotation is not an intrusion investigation. If code execution is suspected,
   treat the host as compromised ([Talos][talos]).
 - Server 2012 and 2012 R2 are not handled: no Microsoft update is listed for them.
+- The PowerShell 2.0 stop is covered by a parser test only and has not been run on a
+  Server 2008 R2 host yet.
 - The reason for the `wusa` failure on Server 2016 is unexplained.
 
 ## 6. Recommendations

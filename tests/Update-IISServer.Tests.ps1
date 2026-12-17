@@ -476,6 +476,28 @@ Describe 'Main flow' {
     }
 }
 
+Describe 'PowerShell 2.0 parsing (Server 2008 R2 must get a result line, not a parse error)' {
+    BeforeAll {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
+    }
+    It 'uses no -in or -notin (PowerShell 3.0 operators)' {
+        $hits = $ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and
+            @('In', 'NotIn') -contains $n.Operator.ToString() }, $true)
+        @($hits).Count | Should -Be 0
+    }
+    It 'gives every named attribute argument a value (SupportsShouldProcess=$true)' {
+        $hits = $ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.NamedAttributeArgumentAst] -and $n.ExpressionOmitted }, $true)
+        @($hits | ForEach-Object { $_.Extent.Text }) | Should -BeNullOrEmpty
+    }
+    It 'stops with FAILED and exit 1 before PowerShell 3.0 code runs' {
+        $text = Get-Content $ScriptPath -Raw
+        $text | Should -Match '(?s)PSVersion\.Major -lt 3\).*?FAILED: unsupported OS.*?exit 1'
+        $text.IndexOf('PSVersion.Major -lt 3') | Should -BeLessThan $text.IndexOf('SecurityProtocolType]::Tls12')
+    }
+}
+
 Describe 'Complete-Run (separate process, it calls exit)' {
     BeforeAll {
         function Invoke-CompleteRun {

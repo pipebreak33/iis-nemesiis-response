@@ -39,7 +39,7 @@
     Author:  André
     Created: 2026-12-15
 #>
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess=$true)]
 param(
     [switch]$RotateKeys,
     [switch]$Force,
@@ -49,6 +49,21 @@ param(
     [string]$BackupDir = 'C:\Temp\MachineKeyBackup',
     [string]$CustomField
 )
+
+# PowerShell 2.0 means Server 2008 R2 / Windows 7 or older: Microsoft has no update for
+# these releases and the rest of the script needs PowerShell 3.0, so report and stop here.
+# This block and everything above it must keep parsing on PowerShell 2.0.
+if ($PSVersionTable.PSVersion.Major -lt 3) {
+    $osName = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductName
+    $line = 'FAILED: unsupported OS ({0}, PowerShell {1}), no Microsoft update listed, isolate or migrate | {2} | 00:00:00' -f $osName, $PSVersionTable.PSVersion, $env:COMPUTERNAME
+    Write-Output $line
+    if ($CustomField) {
+        $value = '{0:yyyy-MM-dd HH:mm} {1}' -f (Get-Date), $line
+        if ($value.Length -gt 199) { $value = $value.Substring(0, 196) + '...' }
+        try { Ninja-Property-Set $CustomField $value 2>&1 | Out-Null } catch { }
+    }
+    exit 1
+}
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -122,7 +137,7 @@ function Write-Step([string]$Message) {
 }
 
 function Install-CatalogPackage {
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess=$true)]
     param([string]$Kb, [string[]]$Product = @('server.*x64'))
 
     Write-Step "$Kb : searching Update Catalog"
@@ -170,18 +185,18 @@ function Install-CatalogPackage {
         Write-Verbose "$Kb : wusa exit code $($run.ExitCode)"
         # 14081 = 0x80073701 ERROR_SXS_ASSEMBLY_MISSING: the component store is damaged.
         # Repair it with DISM once and try again.
-        if ($run.ExitCode -in 14081, -2147010815) {
+        if (@(14081, -2147010815) -contains $run.ExitCode) {
             Write-Step "$Kb : component store damaged (0x80073701), running DISM RestoreHealth (can take 10-30 min)"
             & dism.exe /Online /Cleanup-Image /RestoreHealth | Out-Host
-            if ($LASTEXITCODE -notin 0, 3010) {
+            if (@(0, 3010) -notcontains $LASTEXITCODE) {
                 throw "component store repair failed (DISM exit code $LASTEXITCODE); run DISM /RestoreHealth with a Windows ISO as /Source, or an in-place repair"
             }
             Write-Step "$Kb : component store repaired, retrying installation"
             $run = Start-Process wusa.exe -ArgumentList "`"$($package.FullName)`" /quiet /norestart" -Wait -PassThru
             Write-Verbose "$Kb : wusa exit code after repair $($run.ExitCode)"
-            if ($run.ExitCode -in 14081, -2147010815) { throw "$Kb : still 0x80073701 after DISM RestoreHealth, an in-place repair may be needed" }
+            if (@(14081, -2147010815) -contains $run.ExitCode) { throw "$Kb : still 0x80073701 after DISM RestoreHealth, an in-place repair may be needed" }
         }
-        if ($run.ExitCode -in -2145124329, -2145124330) {
+        if (@(-2145124329, -2145124330) -contains $run.ExitCode) {
             Write-Step "$Kb : wusa refused (exit $($run.ExitCode)), falling back to DISM"
             # wusa can report "not applicable" although DISM accepts the cab
             $cabDir = Join-Path $folder 'cab'
@@ -190,16 +205,16 @@ function Install-CatalogPackage {
             $cab = Get-ChildItem $cabDir -Filter "*$Kb*.cab" | Select-Object -First 1
             if (-not $cab) { throw "no cab for $Kb in package" }
             & dism.exe /Online /Add-Package "/PackagePath:$($cab.FullName)" /NoRestart | Out-Host
-            if ($LASTEXITCODE -notin 0, 3010) { throw "DISM exit code $LASTEXITCODE for $Kb" }
+            if (@(0, 3010) -notcontains $LASTEXITCODE) { throw "DISM exit code $LASTEXITCODE for $Kb" }
         }
         elseif ($run.ExitCode -eq -2145124343) { throw "$Kb : another operation in progress (0x80240009), wait or restart" }
-        elseif ($run.ExitCode -notin 0, 3010, 2359302) { throw "wusa exit code $($run.ExitCode) for $Kb" }
+        elseif (@(0, 3010, 2359302) -notcontains $run.ExitCode) { throw "wusa exit code $($run.ExitCode) for $Kb" }
     }
 }
 
 
 function Update-MachineKeys {
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess=$true)]
     param()
 
     $savedWhatIf = $WhatIfPreference
@@ -284,10 +299,10 @@ try {
     $serverBuilds = 14393, 17763, 20348, 26100
     $key = if ($isServer -and $build -eq 26100) { '26100-server' } else { "$build" }
     $target = $targets[$key]
-    if (($isServer -and $build -notin $serverBuilds) -or (-not $isServer -and $build -eq 20348)) { $target = $null }
+    if (($isServer -and $serverBuilds -notcontains $build) -or (-not $isServer -and $build -eq 20348)) { $target = $null }
     if (-not $target) {
         # 2012/2012 R2 (builds 9200/9600): Microsoft lists no update for these releases
-        $note = if ($build -in 9200, 9600) { ', no Microsoft update listed, isolate or migrate' }
+        $note = if (@(9200, 9600) -contains $build) { ', no Microsoft update listed, isolate or migrate' }
                 elseif (-not $isServer) { ', release out of servicing, upgrade' } else { '' }
         Complete-Run "SKIPPED: unsupported OS ($($os.ProductName), build $build$note)"
     }
@@ -318,10 +333,10 @@ try {
         switch ($build) {
             14393 { if ($release -ge 528040) { $netKb = 'KB5137295' } }   # 4.7.2 and older: included in the 1607 cumulative update
             17763 { if ($release -ge 528040) { $netKb = 'KB5137289' } else { $netKb = 'KB5137290' } }
-            { $_ -in 19044, 19045 } { if ($release -ge 533320) { $netKb = 'KB5137285' } else { $netKb = 'KB5137288' } }
+            { @(19044, 19045) -contains $_ } { if ($release -ge 533320) { $netKb = 'KB5137285' } else { $netKb = 'KB5137288' } }
             20348 { if ($release -ge 533320) { $netKb = 'KB5137284' } else { $netKb = 'KB5137287' } }
             22631 { $netKb = 'KB5137286' }
-            { $_ -in 26100, 26200 } { $netKb = 'KB5137282' }
+            { @(26100, 26200) -contains $_ } { $netKb = 'KB5137282' }
             26300 { $netKb = 'KB5137299' }
             28000 { $netKb = 'KB5137297' }
         }
