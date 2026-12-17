@@ -12,12 +12,14 @@
        .NET 3.5 update. Hotpatch builds count as patched. Packages come from Microsoft
        Update Catalog, signatures are verified, wusa is used first with DISM
        as fallback. The server is never restarted by the script.
-    2. With -RotateKeys, and only when everything is installed and no restart
+    2. On a patched server with IIS, reports KEYS NOT ROTATED (exit 1) until the
+       machine keys have been rotated on or after the day the update was
+       installed. With -RotateKeys, and only when everything is installed and no restart
        is pending, writes new explicit machineKey values for every managed
        IIS site and application and restarts IIS. Exchange and SharePoint
        are skipped. Old web.config files are backed up first.
     Key rotation does not replace an intrusion check.
-    Exit 0 = done or restart needed. Exit 1 = failed.
+    Exit 0 = done or restart needed. Exit 1 = failed or keys not rotated.
 .PARAMETER RotateKeys
     Rotate the ASP.NET machine keys once the server is patched.
 .PARAMETER Force
@@ -130,6 +132,23 @@ function New-HexKey {
     $rng.GetBytes($buffer)
     $rng.Dispose()
     -join ($buffer | ForEach-Object { $_.ToString('X2') })
+}
+
+function Set-RotationMarker {
+    New-Item $MarkerKey -Force | Out-Null
+    Set-ItemProperty $MarkerKey -Name MachineKeysRotated -Value (Get-Date -Format 's')
+}
+
+function Get-PatchDate {
+    # Latest install date among the fix KBs that are installed. $null when none
+    # is listed, e.g. when a later cumulative update superseded them.
+    param([string[]]$Kb)
+    $dates = foreach ($k in $Kb) {
+        if (-not $k) { continue }
+        $h = Get-HotFix -Id $k -ErrorAction SilentlyContinue
+        if ($h -and $h.InstalledOn) { [datetime]$h.InstalledOn }
+    }
+    $dates | Sort-Object | Select-Object -Last 1
 }
 
 function Write-Step([string]$Message) {
@@ -265,8 +284,7 @@ function Update-MachineKeys {
     }
     foreach ($s in $skipped) { Write-Warning "Skipped $s" }
     if (-not $WhatIfPreference -and $done -gt 0) {
-        New-Item $MarkerKey -Force | Out-Null
-        Set-ItemProperty $MarkerKey -Name MachineKeysRotated -Value (Get-Date -Format 's')
+        Set-RotationMarker
         if (-not $NoIisReset) { & iisreset.exe /restart | Out-Null }
     }
     return $done
@@ -391,17 +409,38 @@ try {
     if (-not $iisFixed) { Complete-Run "FAILED: build $build.$ubr is below $($target.Ubr) and no update was found" 1 }
     if (-not $netFixed) { Complete-Run "FAILED: System.Web $webVersion is below $expected, check the .NET Framework update" 1 }
 
-    if (-not $RotateKeys) { Complete-Run "OK: patched (build $build.$ubr, System.Web $webVersion)" }
+    $patched = "patched (build $build.$ubr, System.Web $webVersion)"
+    if (-not $hasIis) {
+        if ($RotateKeys) { Complete-Run 'OK: patched, no IIS on this server, nothing to rotate' }
+        Complete-Run "OK: $patched"
+    }
 
-    if (-not (Get-Service W3SVC -ErrorAction SilentlyContinue)) { Complete-Run 'OK: patched, no IIS on this server, nothing to rotate' }
-
+    # With IIS the job is only done once the keys were rotated after the update was
+    # installed: keys that leaked before the patch stay valid until they are replaced.
+    # InstalledOn has no time of day, so the dates are compared by day.
+    $patchDate = Get-PatchDate @($target.Kb, $target.HotpatchKb, $netKb, $(if ($build -eq 28000) { 'KB5138063' }))
     $previous = (Get-ItemProperty $MarkerKey -Name MachineKeysRotated -ErrorAction SilentlyContinue).MachineKeysRotated
-    if ($previous -and -not $Force) { Complete-Run "OK: patched, keys already rotated $previous (use -Force to repeat)" }
+    $rotatedAt = $null
+    if ($previous) { try { $rotatedAt = [datetime]$previous } catch { $rotatedAt = $null } }
+    $current = $rotatedAt -and (-not $patchDate -or $rotatedAt.Date -ge $patchDate.Date)
+    $since = if ($patchDate) { ' (update installed {0:yyyy-MM-dd})' -f $patchDate } else { '' }
+
+    if (-not $RotateKeys) {
+        if ($current) { Complete-Run "OK: $patched, keys rotated $previous$since" }
+        $last = if ($previous) { "last rotated $previous" } else { 'never rotated by this script' }
+        Complete-Run "KEYS NOT ROTATED: $patched, machine keys $last$since; run with -RotateKeys" 1
+    }
+
+    if ($current -and -not $Force) { Complete-Run "OK: patched, keys already rotated $previous$since (use -Force to repeat)" }
 
     Write-Step 'Rotating ASP.NET machine keys'
     $count = Update-MachineKeys
     if ($WhatIfPreference) { Complete-Run "WHATIF: would rotate machine keys for $count site(s)/app(s)" }
-    if ($count -eq 0) { Complete-Run 'OK: patched, no site uses a managed (ASP.NET) app pool, nothing to rotate' }
+    if ($count -eq 0) {
+        # Recorded so later runs without -RotateKeys report OK for this host
+        Set-RotationMarker
+        Complete-Run 'OK: patched, no site uses a managed (ASP.NET) app pool, nothing to rotate'
+    }
     Complete-Run "OK: patched, machine keys rotated for $count site(s)/app(s)"
 }
 catch {

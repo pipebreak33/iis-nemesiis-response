@@ -221,7 +221,8 @@ Describe 'Main flow' {
         Mock Get-ItemProperty { [pscustomobject]@{ Install = $Srv.Net35 } } -ParameterFilter { $Path -like '*NDP\v3.5' }
         Mock Get-ItemProperty { [pscustomobject]@{ MachineKeysRotated = $Srv.Rotated } } -ParameterFilter { $Path -like '*ServerPatching' }
         Mock Get-Service { if ($Srv.IIS) { [pscustomobject]@{ Name = 'W3SVC' } } }
-        Mock Get-HotFix { if ($Srv.HotFixes -contains $Id) { [pscustomobject]@{ HotFixID = $Id } } }
+        Mock Get-HotFix { if ($Srv.HotFixes -contains $Id) { [pscustomobject]@{ HotFixID = $Id; InstalledOn = $Srv.InstalledOn } } }
+        Mock Set-RotationMarker { $script:MarkerSet = $true }
         Mock Get-SystemWebVersion { if ($Srv.Web) { [version]$Srv.Web } }
         Mock Get-Process { if ($Srv.WusaRunning) { [pscustomobject]@{ Name = 'wusa' } } } -ParameterFilter { $Name -eq 'wusa' }
         Mock Test-ServicingBusy { $Srv.Busy }
@@ -238,6 +239,7 @@ Describe 'Main flow' {
 
         function Invoke-Run {
             $script:Runs = [System.Collections.Generic.List[object]]::new()
+            $script:MarkerSet = $false
             try { Invoke-Main } catch { if ("$_" -ne 'COMPLETE-RUN') { throw } }
             $script:Runs[0]
         }
@@ -247,7 +249,7 @@ Describe 'Main flow' {
                 Build = $Build; Ubr = $Ubr; Type = 'Server'; Product = 'Windows Server'
                 Release = $Release; Web = $Web; IIS = $true; HotFixes = @(); Fail = @()
                 WusaRunning = $false; Busy = $false; RebootPending = $false; FreeGB = 50
-                Rotated = $null; Rotatable = 2; Version = $null; Net35 = 0
+                Rotated = $null; Rotatable = 2; Version = $null; Net35 = 0; InstalledOn = $null
                 Installed = [System.Collections.Generic.List[string]]::new()
             }
         }
@@ -327,7 +329,7 @@ Describe 'Main flow' {
             @{ Build = 26300; Ubr = 10191; Type = 'Client' }
         ) {
             $Srv = New-Server -Build $Build -Ubr $Ubr -Release 533509 -Web '4.8.9366.0'; $Srv.Type = $Type
-            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
+            (Invoke-Run).Status | Should -BeLike '*: patched (build*'
             $Srv.Installed.Count | Should -Be 0
         }
         It 'does not take the standard build before the fix for a hotpatch (<Type> <Ubr>)' -ForEach @(
@@ -358,9 +360,9 @@ Describe 'Main flow' {
         }
         It 'leaves .NET 3.5 alone on 26H1 when 3.5 is off or already updated' {
             $Srv = New-Server -Build 28000 -Ubr 3782 -Release 533509 -Web '4.8.9366.0'; $Srv.Type = 'Client'
-            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
+            (Invoke-Run).Status | Should -BeLike '*: patched (build*'
             $Srv.Net35 = 1; $Srv.HotFixes = @('KB5138063')
-            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
+            (Invoke-Run).Status | Should -BeLike '*: patched (build*'
             $Srv.Installed.Count | Should -Be 0
         }
         It 'fails on Windows 11 23H2 with IIS, which has no IIS update' {
@@ -440,11 +442,33 @@ Describe 'Main flow' {
     Context 'Patched server' {
         BeforeEach { $Srv = New-Server -Ubr 9625 -Web '4.8.4813.0' }
 
-        It 'reports OK without -RotateKeys' {
+        It 'reports KEYS NOT ROTATED (exit 1) on an IIS server whose keys were never rotated' {
+            $r = Invoke-Run
+            $r.Status | Should -Be 'KEYS NOT ROTATED: patched (build 17763.9625, System.Web 4.8.4813.0), machine keys never rotated by this script; run with -RotateKeys'
+            $r.Code | Should -Be 1
+            Should -Invoke Update-MachineKeys -Times 0
+        }
+        It 'reports KEYS NOT ROTATED when the last rotation is older than the update' {
+            $Srv.HotFixes = @('KB5143582'); $Srv.InstalledOn = [datetime]'2026-12-15'; $Srv.Rotated = '2025-06-01T10:00:00'
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'KEYS NOT ROTATED:*last rotated 2025-06-01T10:00:00 (update installed 2026-12-15); run with -RotateKeys'
+            $r.Code | Should -Be 1
+        }
+        It 'reports OK when the keys were rotated on or after the update day' {
+            $Srv.HotFixes = @('KB5143582', 'KB5137289'); $Srv.InstalledOn = [datetime]'2026-12-15'; $Srv.Rotated = '2026-12-15T12:07:00'
+            $r = Invoke-Run
+            $r.Status | Should -Be 'OK: patched (build 17763.9625, System.Web 4.8.4813.0), keys rotated 2026-12-15T12:07:00 (update installed 2026-12-15)'
+            $r.Code | Should -Be 0
+        }
+        It 'accepts a recorded rotation when no fix KB is listed (superseded by a later update)' {
+            $Srv.Rotated = '2026-12-15T12:07:00'
+            (Invoke-Run).Code | Should -Be 0
+        }
+        It 'reports OK without IIS, where there are no keys to rotate' {
+            $Srv.IIS = $false; $IncludeNonIIS = $true
             $r = Invoke-Run
             $r.Status | Should -Be 'OK: patched (build 17763.9625, System.Web 4.8.4813.0)'
             $r.Code | Should -Be 0
-            Should -Invoke Update-MachineKeys -Times 0
         }
         It 'fails when System.Web is still old although the update is installed' {
             $Srv.Web = '4.8.4700.0'; $Srv.HotFixes = @('KB5137289')
@@ -461,6 +485,11 @@ Describe 'Main flow' {
             (Invoke-Run).Status | Should -BeLike 'OK: patched, keys already rotated 2026-12-15T12:07:00*'
             Should -Invoke Update-MachineKeys -Times 0
         }
+        It 'rotates again with -RotateKeys when the last rotation is older than the update' {
+            $RotateKeys = $true; $Srv.HotFixes = @('KB5143582'); $Srv.InstalledOn = [datetime]'2026-12-15'; $Srv.Rotated = '2025-06-01T10:00:00'
+            (Invoke-Run).Status | Should -Be 'OK: patched, machine keys rotated for 2 site(s)/app(s)'
+            Should -Invoke Update-MachineKeys -Times 1
+        }
         It 'rotates again with -Force' {
             $RotateKeys = $true; $Force = $true; $Srv.Rotated = '2026-12-15T12:07:00'
             (Invoke-Run).Status | Should -BeLike 'OK: patched, machine keys rotated*'
@@ -468,6 +497,7 @@ Describe 'Main flow' {
         It 'does not report zero rotated sites as rotated' {
             $RotateKeys = $true; $Srv.Rotatable = 0
             (Invoke-Run).Status | Should -BeLike 'OK: patched, no site uses a managed*'
+            $script:MarkerSet | Should -BeTrue
         }
         It 'reports WHATIF for rotation with -WhatIf' {
             $RotateKeys = $true; $WhatIfPreference = $true

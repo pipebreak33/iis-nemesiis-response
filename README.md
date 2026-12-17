@@ -60,7 +60,8 @@ Run elevated. Test on one host first. See [Limitations](#5-limitations).
 
 | Output prefix | Meaning |
 |---|---|
-| `OK:` | Patched (and keys rotated if requested) |
+| `OK:` | Patched. On a host with IIS also: machine keys rotated on or after the day the update was installed |
+| `KEYS NOT ROTATED:` | Patched, but IIS runs with keys that predate the update; exit code 1. Run with `-RotateKeys` |
 | `REBOOT REQUIRED:` | Packages installed; restart, then run again |
 | `REBOOT PENDING:` | A restart is already waiting; exit 0 |
 | `SKIPPED:` | Server without IIS (unless `-IncludeNonIIS`), or unsupported OS build, including Server 2012 and 2012 R2 and client releases out of servicing |
@@ -298,7 +299,9 @@ flowchart TD
     D -- no --> I{Restart pending?}
     I -- yes --> J[REBOOT PENDING]
     I -- no --> K{-RotateKeys?}
-    K -- no --> L[OK: patched]
+    K -- no --> L{IIS and keys older<br/>than the update?}
+    L -- no --> L2[OK: patched]
+    L -- yes --> L3[KEYS NOT ROTATED<br/>exit 1]
     K -- yes --> M[Back up web.config<br/>write new machineKey<br/>to each managed site/app]
     M --> N[iisreset, record marker<br/>OK: keys rotated]
 ```
@@ -313,6 +316,13 @@ flowchart TD
    explicit `machineKey` values to every managed IIS site and application
    (Exchange and SharePoint skipped), backs up `web.config`, restarts IIS and
    records a marker so a second run does not rotate again (`-Force` overrides).
+5. On a patched host with IIS, compares that marker with the install date of the
+   fix (`Get-HotFix ... InstalledOn`). The host is `OK:` only when the keys were
+   rotated on or after that day; otherwise the run ends with `KEYS NOT ROTATED:`
+   and exit code 1, also without `-RotateKeys`. Keys that leaked before the patch
+   stay valid until they are replaced. A rotation older than the update is
+   repeated by `-RotateKeys` without `-Force`. Hosts with no managed site record
+   the marker too, so they report `OK:`.
 
 Keys are never printed, only a four-byte fingerprint.
 
@@ -363,6 +373,11 @@ The script runs as System from an RMM automation. In NinjaOne:
 - Rotation is not an intrusion investigation. If code execution is suspected,
   treat the host as compromised ([Talos][talos]).
 - Server 2012 and 2012 R2 are not handled: no Microsoft update is listed for them.
+- The key check only knows rotations made by this script (the registry marker).
+  Keys rotated by hand show as `KEYS NOT ROTATED:` until the script has run once
+  with `-RotateKeys`. `InstalledOn` has no time of day, so the comparison is by day,
+  and when no fix KB is listed (superseded by a later update) any recorded
+  rotation counts.
 - The PowerShell 2.0 stop is covered by a parser test only and has not been run on a
   Server 2008 R2 host yet.
 - The reason for the `wusa` failure on Server 2016 is unexplained.
