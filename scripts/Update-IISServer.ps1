@@ -1,11 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Patches a Windows Server with IIS against the December 2026 IIS and .NET
-    Framework vulnerabilities and, optionally, rotates the ASP.NET machine keys.
+    Patches Windows against the December 2026 IIS and .NET Framework
+    vulnerabilities and, optionally, rotates the ASP.NET machine keys.
 .DESCRIPTION
-    Server 2016-2025. Run it, restart when told to, run it again.
-    1. Installs what is missing: servicing stack (2016), the IIS security
-       update and the .NET Framework update. Packages come from Microsoft
+    Server 2016-2025 and Windows 10 1607/1809/21H2/22H2, Windows 11
+    23H2/24H2/25H2/26H2/26H1. Run it, restart when told to, run it again.
+    On servers it only runs where IIS is installed unless -IncludeNonIIS is
+    given; on clients it always runs, since the .NET flaw applies everywhere.
+    1. Installs what is missing: servicing stack (1607), the out-of-band
+       Windows update, the .NET Framework update and, on 26H1, the separate
+       .NET 3.5 update. Hotpatch builds count as patched. Packages come from Microsoft
        Update Catalog, signatures are verified, wusa is used first with DISM
        as fallback. The server is never restarted by the script.
     2. With -RotateKeys, and only when everything is installed and no restart
@@ -19,7 +23,7 @@
 .PARAMETER Force
     Rotate again even if a previous rotation is recorded.
 .PARAMETER IncludeNonIIS
-    Also run on servers without IIS.
+    Also run on servers without IIS. Clients always run.
 .PARAMETER NoIisReset
     Do not restart IIS after rotating keys.
 .PARAMETER WorkDir
@@ -119,13 +123,18 @@ function Write-Step([string]$Message) {
 
 function Install-CatalogPackage {
     [CmdletBinding(SupportsShouldProcess)]
-    param([string]$Kb)
+    param([string]$Kb, [string[]]$Product = @('server.*x64'))
 
     Write-Step "$Kb : searching Update Catalog"
     $search = Invoke-WebRequest -UseBasicParsing -Headers @{ 'Accept-Language' = 'en-US' } `
         -Uri "https://www.catalog.update.microsoft.com/Search.aspx?q=$Kb"
     $rows = [regex]::Matches($search.Content, '(?s)<a id=[''"]([0-9a-f-]{36})_link[''"][^>]*>(.*?)</a>')
-    $row = $rows | Where-Object { $_.Groups[2].Value -match 'server.*x64' } | Select-Object -First 1
+    # Patterns from most to least specific; the first that matches a title wins
+    $row = $null
+    foreach ($pattern in $Product) {
+        $row = $rows | Where-Object { $_.Groups[2].Value -match $pattern } | Select-Object -First 1
+        if ($row) { break }
+    }
     if (-not $row) { throw "$Kb not found in catalog" }
     $id = $row.Groups[1].Value
     Write-Verbose "$Kb : update id $id"
@@ -254,22 +263,48 @@ try {
     $build = [int]$os.CurrentBuildNumber
     $ubr = [int]$os.UBR
 
-    $iisTargets = @{
-        14393 = @{ Kb = 'KB5143581'; Ubr = 9784; Ssu = 'KB5134638' }
-        17763 = @{ Kb = 'KB5143582'; Ubr = 9625 }
-        20348 = @{ Kb = 'KB5143584'; Ubr = 6019 }
-        26100 = @{ Kb = 'KB5143580'; Ubr = 34034 }
+    $isServer = "$($os.InstallationType)" -like 'Server*'
+    # Out-of-band Windows update per build (Microsoft KB pages, December 10 2026).
+    # Hotpatch builds from HotpatchUbr up to, not including, the December 8
+    # standard build (HotpatchEnd) also carry the fix.
+    $win11 = @{ Kb = 'KB5143579'; Ubr = 10251; HotpatchKb = 'KB5143587'; HotpatchUbr = 10187; HotpatchEnd = 10248 }
+    $targets = @{
+        '14393'        = @{ Kb = 'KB5143581'; Ubr = 9784; Ssu = 'KB5134638' }   # Server 2016, Windows 10 1607
+        '17763'        = @{ Kb = 'KB5143582'; Ubr = 9625 }                      # Server 2019, Windows 10 1809
+        '19044'        = @{ Kb = 'KB5143583'; Ubr = 7943 }                      # Windows 10 21H2
+        '19045'        = @{ Kb = 'KB5143583'; Ubr = 7943 }                      # Windows 10 22H2
+        '20348'        = @{ Kb = 'KB5143584'; Ubr = 6019 }                      # Server 2022
+        '22631'        = @{ Kb = $null }                                        # Windows 11 23H2: no IIS update
+        '26100'        = $win11                                                 # Windows 11 24H2
+        '26200'        = $win11                                                 # Windows 11 25H2
+        '26300'        = $win11                                                 # Windows 11 26H2
+        '28000'        = @{ Kb = 'KB5143578'; Ubr = 3782 }                      # Windows 11 26H1
+        '26100-server' = @{ Kb = 'KB5143580'; Ubr = 34034; HotpatchKb = 'KB5143588'; HotpatchUbr = 33922; HotpatchEnd = 34029 }
     }
-    $target = $iisTargets[$build]
-    if ($os.InstallationType -notlike 'Server*' -or -not $target) {
+    $serverBuilds = 14393, 17763, 20348, 26100
+    $key = if ($isServer -and $build -eq 26100) { '26100-server' } else { "$build" }
+    $target = $targets[$key]
+    if (($isServer -and $build -notin $serverBuilds) -or (-not $isServer -and $build -eq 20348)) { $target = $null }
+    if (-not $target) {
         # 2012/2012 R2 (builds 9200/9600): Microsoft lists no update for these releases
-        $note = if ($build -in 9200, 9600) { ', no Microsoft update listed, isolate or migrate' } else { '' }
+        $note = if ($build -in 9200, 9600) { ', no Microsoft update listed, isolate or migrate' }
+                elseif (-not $isServer) { ', release out of servicing, upgrade' } else { '' }
         Complete-Run "SKIPPED: unsupported OS ($($os.ProductName), build $build$note)"
     }
-    if (-not $IncludeNonIIS -and -not (Get-Service W3SVC -ErrorAction SilentlyContinue)) { Complete-Run 'SKIPPED: no IIS' }
+    $hasIis = [bool](Get-Service W3SVC -ErrorAction SilentlyContinue)
+    if ($isServer -and -not $IncludeNonIIS -and -not $hasIis) { Complete-Run 'SKIPPED: no IIS' }
 
-    # IIS update. 26100.33922 is the hotpatch build.
-    $iisFixed = ($ubr -ge $target.Ubr) -or ($build -eq 26100 -and $ubr -eq 33922)
+    # Update Catalog titles: servers by name, clients by version and architecture
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $version = if ($os.DisplayVersion) { $os.DisplayVersion } else { $os.ReleaseId }
+    $products = if ($isServer) { @('server.*x64') } else { @("windows 1[01],? version $version\b.*$arch", "windows 1[01].*$arch") }
+
+    # Windows update. No update for the release (Windows 11 23H2) is fine without IIS.
+    if ($target.Kb) {
+        $iisFixed = ($ubr -ge $target.Ubr) -or
+            ($target.HotpatchUbr -and $ubr -ge $target.HotpatchUbr -and $ubr -lt $target.HotpatchEnd)
+    }
+    else { $iisFixed = -not $hasIis }
 
     # .NET Framework 4.x: fixed System.Web version and update by OS and release
     $release = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction SilentlyContinue).Release
@@ -281,20 +316,31 @@ try {
         elseif ($release -ge 528040) { $expected = [version]'4.8.4813.0' }
         else                         { $expected = [version]'4.7.4152.0' }
         switch ($build) {
-            14393 { if ($release -ge 528040) { $netKb = 'KB5137295' } }   # 4.7.2 and older: included in the 2016 cumulative update
+            14393 { if ($release -ge 528040) { $netKb = 'KB5137295' } }   # 4.7.2 and older: included in the 1607 cumulative update
             17763 { if ($release -ge 528040) { $netKb = 'KB5137289' } else { $netKb = 'KB5137290' } }
+            { $_ -in 19044, 19045 } { if ($release -ge 533320) { $netKb = 'KB5137285' } else { $netKb = 'KB5137288' } }
             20348 { if ($release -ge 533320) { $netKb = 'KB5137284' } else { $netKb = 'KB5137287' } }
-            26100 { $netKb = 'KB5137282' }
+            22631 { $netKb = 'KB5137286' }
+            { $_ -in 26100, 26200 } { $netKb = 'KB5137282' }
+            26300 { $netKb = 'KB5137299' }
+            28000 { $netKb = 'KB5137297' }
         }
+    }
+    # 26H1 is the only release with a separate .NET 3.5 update. It has no
+    # System.Web 4.x to compare, so the installed KB is the check.
+    $net35Kb = $null
+    if ($build -eq 28000 -and (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v3.5' -ErrorAction SilentlyContinue).Install -eq 1) {
+        if (-not (Get-HotFix -Id 'KB5138063' -ErrorAction SilentlyContinue)) { $net35Kb = 'KB5138063' }
     }
     $netFixed = (-not $expected) -or ($webVersion -ge $expected)
 
     $queue = New-Object System.Collections.Generic.List[string]
-    if (-not $iisFixed -and -not (Get-HotFix -Id $target.Kb -ErrorAction SilentlyContinue)) {
+    if (-not $iisFixed -and $target.Kb -and -not (Get-HotFix -Id $target.Kb -ErrorAction SilentlyContinue)) {
         if ($target.Ssu -and -not (Get-HotFix -Id $target.Ssu -ErrorAction SilentlyContinue)) { $queue.Add($target.Ssu) }
         $queue.Add($target.Kb)
     }
     if (-not $netFixed -and $netKb -and -not (Get-HotFix -Id $netKb -ErrorAction SilentlyContinue)) { $queue.Add($netKb) }
+    if ($net35Kb) { $queue.Add($net35Kb) }
 
     Write-Step "Build $build.$ubr, System.Web $webVersion, queue: $(if ($queue.Count) { $queue -join ', ' } else { 'nothing' })"
     if ($queue.Count -gt 0) {
@@ -308,7 +354,7 @@ try {
         $later = @()
         foreach ($item in $queue) {
             try {
-                Install-CatalogPackage $item
+                Install-CatalogPackage $item $products
                 $installed += $item
                 Write-Step "$item : done"
             }
@@ -326,6 +372,7 @@ try {
 
     if (Test-RebootPending) { Complete-Run 'REBOOT PENDING: restart, then run again' }
 
+    if (-not $iisFixed -and -not $target.Kb) { Complete-Run "FAILED: IIS is installed but Microsoft has no IIS update for $($os.ProductName) $version, upgrade to 24H2 or later" 1 }
     if (-not $iisFixed) { Complete-Run "FAILED: build $build.$ubr is below $($target.Ubr) and no update was found" 1 }
     if (-not $netFixed) { Complete-Run "FAILED: System.Web $webVersion is below $expected, check the .NET Framework update" 1 }
 

@@ -2,13 +2,14 @@
 
 # iis-nemesiis-response
 
-**Out-of-band IIS and .NET Framework remediation on Windows Server 2016–2025**
+**Out-of-band IIS and .NET Framework remediation on Windows Server 2016–2025 and Windows 10/11**
 
 A field report and a single idempotent script for patching, fallback installation
 and ASP.NET machine-key rotation — December 2026.
 
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white)
 ![Windows Server](https://img.shields.io/badge/Windows%20Server-2016%20%7C%202019%20%7C%202022%20%7C%202025-0078D4?logo=windows&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![CVE](https://img.shields.io/badge/CVE-2026--105519%20%7C%202026--142748-B60205)
 ![Status](https://img.shields.io/badge/status-field%20report-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -62,7 +63,7 @@ Run elevated. Test on one host first. See [Limitations](#5-limitations).
 | `OK:` | Patched (and keys rotated if requested) |
 | `REBOOT REQUIRED:` | Packages installed; restart, then run again |
 | `REBOOT PENDING:` | A restart is already waiting; exit 0 |
-| `SKIPPED:` | No IIS (unless `-IncludeNonIIS`), or unsupported OS build, including Server 2012 and 2012 R2 |
+| `SKIPPED:` | Server without IIS (unless `-IncludeNonIIS`), or unsupported OS build, including Server 2012 and 2012 R2 and client releases out of servicing |
 | `WHATIF:` | Dry-run result |
 | `FAILED:` | See the message; exit code 1 |
 
@@ -81,10 +82,22 @@ An exit code of 0 does not mean the host is finished. Read the result line: only
 
 | OS | IIS update | Fixed build |
 |---|---|---|
-| Server 2016 | KB5143581 | 14393.9784 |
-| Server 2019 | KB5143582 | 17763.9625 |
+| Server 2016, Windows 10 1607 | KB5143581 | 14393.9784 |
+| Server 2019, Windows 10 1809 | KB5143582 | 17763.9625 |
+| Windows 10 21H2 / 22H2 | KB5143583 | 19044.7943 / 19045.7943 |
 | Server 2022 | KB5143584 | 20348.6019 |
+| Windows 11 23H2 | – (no IIS update listed) | – |
+| Windows 11 24H2 / 25H2 / 26H2 | KB5143579 (hotpatch KB5143587) | 26100/26200/26300.10251 (hotpatch .10187) |
+| Windows 11 26H1 | KB5143578 | 28000.3782 |
 | Server 2025 | KB5143580 (hotpatch KB5143588) | 26100.34034 (hotpatch 26100.33922) |
+
+A hotpatch build counts as patched from the build in brackets up to, but not
+including, the December 8 standard build (26100.34029 on Server 2025, .10248 on
+Windows 11); later hotpatches carry the fix too. The script recognises hotpatch
+builds but installs the standard update where the fix is missing: it works on
+hotpatch-enrolled devices too, and moves them off the hotpatch cadence until the
+next baseline. Windows 11 23H2 gets only the .NET update; with IIS installed the
+script fails and says to upgrade.
 
 **Server 2012 and 2012 R2.** Microsoft lists no update for either release, and
 neither appears among the affected platforms in Microsoft's CVE record; the vendor
@@ -101,10 +114,14 @@ versions are checked against Microsoft's [CVE record][cverecord]: 4.7.4152.0 for
 
 | OS | Combined update | .NET 4.6.2–4.7.2 | .NET 4.8 | .NET 4.8.1 |
 |---|---|---|---|---|
-| Server 2016 | – | KB5134786 (the OS cumulative update) | KB5137295 | – |
-| Server 2019 | KB5139772 | KB5137290 | KB5137289 | – |
+| Server 2016, Windows 10 1607 | – | KB5134786 (the OS cumulative update) | KB5137295 | – |
+| Server 2019, Windows 10 1809 | KB5139772 | KB5137290 | KB5137289 | – |
+| Windows 10 21H2 / 22H2 | – | – | KB5137288 | KB5137285 |
 | Server 2022 | KB5139776 | – | KB5137287 | KB5137284 |
-| Server 2025 | – | – | – | KB5137282 |
+| Windows 11 23H2 | – | – | – | KB5137286 |
+| Windows 11 24H2 / 25H2, Server 2025 | – | – | – | KB5137282 |
+| Windows 11 26H2 | – | – | – | KB5137299 |
+| Windows 11 26H1 | – | – | – | KB5137297, plus KB5138063 for .NET 3.5 |
 
 On Server 2016 the .NET 4.6.2–4.7.2 fix is part of the December 8 cumulative
 update, KB5134786, which the out-of-band IIS update KB5143581 supersedes, so the
@@ -112,7 +129,9 @@ script queues no separate .NET update there ([Microsoft][msdefender]). The
 combined updates only decide what Windows Update offers and are never listed as
 installed; the script installs the per-version update. .NET 3.5 is also
 affected and fixed by the same updates, but the script only checks the 4.x
-`System.Web.dll`.
+`System.Web.dll`. The exception is Windows 11 26H1, where .NET 3.5 has its own
+update, KB5138063: the script installs it when .NET 3.5 is turned on and the KB
+is not listed as installed.
 
 ## 2. Methods
 
@@ -277,7 +296,7 @@ flowchart TD
     M --> N[iisreset, record marker<br/>OK: keys rotated]
 ```
 
-1. Skips unsupported builds and, by default, hosts without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS.
+1. Skips unsupported builds and, by default, servers without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS. Clients always run, since the .NET flaw applies to every host.
 2. Computes what is missing from the OS build and `System.Web.dll` version.
 3. Downloads from Update Catalog, verifies Authenticode signatures, installs with
    `wusa` and falls back to DISM on *not applicable*. If `wusa` fails with `0x80073701` (damaged
@@ -329,7 +348,9 @@ The script runs as System from an RMM automation. In NinjaOne:
 - The combined script has been run end to end on **two** Server 2019 hosts. Its
   predecessors (separate patch scripts and one-liners for key rotation) were used
   on the Server 2016 hosts. The 2016, 2022 and 2025 paths of the combined script,
-  and the .NET table for 2022 and 2025, are untested. Use `-WhatIf` first.
+  and the .NET table for 2022 and 2025, are untested. The Windows 10 and 11
+  paths are covered by Pester tests only and have not been run on a client.
+  Use `-WhatIf` first.
 - Rotation interrupts sessions and open forms. One new key pair is shared by all
   managed applications on the host.
 - Rotation is not an intrusion investigation. If code execution is suspected,

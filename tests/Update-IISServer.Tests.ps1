@@ -215,9 +215,10 @@ Describe 'Main flow' {
             throw 'COMPLETE-RUN'
         }
         Mock Get-ItemProperty {
-            [pscustomobject]@{ CurrentBuildNumber = "$($Srv.Build)"; UBR = $Srv.Ubr; InstallationType = $Srv.Type; ProductName = $Srv.Product }
+            [pscustomobject]@{ CurrentBuildNumber = "$($Srv.Build)"; UBR = $Srv.Ubr; InstallationType = $Srv.Type; ProductName = $Srv.Product; DisplayVersion = $Srv.Version }
         } -ParameterFilter { $Path -like '*Windows NT\CurrentVersion' }
         Mock Get-ItemProperty { [pscustomobject]@{ Release = $Srv.Release } } -ParameterFilter { $Path -like '*NDP\v4\Full' }
+        Mock Get-ItemProperty { [pscustomobject]@{ Install = $Srv.Net35 } } -ParameterFilter { $Path -like '*NDP\v3.5' }
         Mock Get-ItemProperty { [pscustomobject]@{ MachineKeysRotated = $Srv.Rotated } } -ParameterFilter { $Path -like '*ServerPatching' }
         Mock Get-Service { if ($Srv.IIS) { [pscustomobject]@{ Name = 'W3SVC' } } }
         Mock Get-HotFix { if ($Srv.HotFixes -contains $Id) { [pscustomobject]@{ HotFixID = $Id } } }
@@ -229,6 +230,7 @@ Describe 'Main flow' {
         Mock Install-CatalogPackage {
             if ($Srv.Fail -contains $Kb) { throw "download failed for $Kb" }
             $Srv.Installed.Add($Kb)
+            $script:Products = $Product
         }
         Mock Update-MachineKeys { $Srv.Rotatable }
         Mock Write-Step { }
@@ -245,7 +247,7 @@ Describe 'Main flow' {
                 Build = $Build; Ubr = $Ubr; Type = 'Server'; Product = 'Windows Server'
                 Release = $Release; Web = $Web; IIS = $true; HotFixes = @(); Fail = @()
                 WusaRunning = $false; Busy = $false; RebootPending = $false; FreeGB = 50
-                Rotated = $null; Rotatable = 2
+                Rotated = $null; Rotatable = 2; Version = $null; Net35 = 0
                 Installed = [System.Collections.Generic.List[string]]::new()
             }
         }
@@ -265,9 +267,21 @@ Describe 'Main flow' {
             $r.Status | Should -BeLike 'SKIPPED: unsupported OS*isolate or migrate*'
             $r.Code | Should -Be 0
         }
-        It 'skips client Windows' {
-            $Srv = New-Server; $Srv.Type = 'Client'
+        It 'skips a client release out of servicing' {
+            $Srv = New-Server -Build 22621; $Srv.Type = 'Client'
+            (Invoke-Run).Status | Should -BeLike 'SKIPPED: unsupported OS*upgrade*'
+        }
+        It 'skips build 20348 as a client' {
+            $Srv = New-Server -Build 20348; $Srv.Type = 'Client'
             (Invoke-Run).Status | Should -BeLike 'SKIPPED: unsupported OS*'
+        }
+        It 'skips a client build on a server' {
+            $Srv = New-Server -Build 19045
+            (Invoke-Run).Status | Should -BeLike 'SKIPPED: unsupported OS*'
+        }
+        It 'patches a client without IIS' {
+            $Srv = New-Server -Build 19045 -Ubr 7000; $Srv.Type = 'Client'; $Srv.IIS = $false
+            (Invoke-Run).Status | Should -BeLike 'REBOOT REQUIRED*'
         }
         It 'skips a server without IIS' {
             $Srv = New-Server; $Srv.IIS = $false
@@ -289,17 +303,75 @@ Describe 'Main flow' {
             @{ Name = '2022, .NET 4.8';   Build = 20348; Ubr = 5870;  Release = 528449; Expected = 'KB5143584', 'KB5137287' }
             @{ Name = '2022, .NET 4.8.1'; Build = 20348; Ubr = 5870;  Release = 533320; Expected = 'KB5143584', 'KB5137284' }
             @{ Name = '2025, .NET 4.8.1'; Build = 26100; Ubr = 30000; Release = 533509; Expected = 'KB5143580', 'KB5137282' }
+            @{ Name = 'Win10 1607, .NET 4.8'; Build = 14393; Ubr = 9000; Release = 528040; Type = 'Client'; Expected = 'KB5134638', 'KB5143581', 'KB5137295' }
+            @{ Name = 'Win10 1809, .NET 4.7.2'; Build = 17763; Ubr = 9487; Release = 461808; Type = 'Client'; Expected = 'KB5143582', 'KB5137290' }
+            @{ Name = 'Win10 21H2, .NET 4.8'; Build = 19044; Ubr = 7900; Release = 528372; Type = 'Client'; Expected = 'KB5143583', 'KB5137288' }
+            @{ Name = 'Win10 22H2, .NET 4.8.1'; Build = 19045; Ubr = 7900; Release = 533320; Type = 'Client'; Expected = 'KB5143583', 'KB5137285' }
+            @{ Name = 'Win11 23H2, .NET 4.8.1'; Build = 22631; Ubr = 6000; Release = 533320; Type = 'Client'; Expected = 'KB5137286' }
+            @{ Name = 'Win11 24H2, .NET 4.8.1'; Build = 26100; Ubr = 10248; Release = 533509; Type = 'Client'; Expected = 'KB5143579', 'KB5137282' }
+            @{ Name = 'Win11 25H2, .NET 4.8.1'; Build = 26200; Ubr = 10000; Release = 533509; Type = 'Client'; Expected = 'KB5143579', 'KB5137282' }
+            @{ Name = 'Win11 26H2, .NET 4.8.1'; Build = 26300; Ubr = 10000; Release = 533509; Type = 'Client'; Expected = 'KB5143579', 'KB5137299' }
+            @{ Name = 'Win11 26H1, .NET 4.8.1'; Build = 28000; Ubr = 3700; Release = 533509; Type = 'Client'; Expected = 'KB5143578', 'KB5137297' }
         ) {
             $Srv = New-Server -Build $Build -Ubr $Ubr -Release $Release -Web '4.7.0.0'
+            if ($Type) { $Srv.Type = $Type }
             $r = Invoke-Run
             $Srv.Installed | Should -Be $Expected
             $r.Status | Should -Be "REBOOT REQUIRED: installed $($Expected -join ', '); run again after restart"
             $r.Code | Should -Be 0
         }
-        It 'treats the 2025 hotpatch build as patched' {
-            $Srv = New-Server -Build 26100 -Ubr 33922 -Release 533509 -Web '4.8.9366.0'
+        It 'treats hotpatch build <Ubr> on <Type> <Build> as patched' -ForEach @(
+            @{ Build = 26100; Ubr = 33922; Type = 'Server' }
+            @{ Build = 26100; Ubr = 33923; Type = 'Server' }
+            @{ Build = 26100; Ubr = 10187; Type = 'Client' }
+            @{ Build = 26300; Ubr = 10191; Type = 'Client' }
+        ) {
+            $Srv = New-Server -Build $Build -Ubr $Ubr -Release 533509 -Web '4.8.9366.0'; $Srv.Type = $Type
             (Invoke-Run).Status | Should -BeLike 'OK: patched*'
             $Srv.Installed.Count | Should -Be 0
+        }
+        It 'does not take the standard build before the fix for a hotpatch (<Type> <Ubr>)' -ForEach @(
+            @{ Ubr = 34029; Type = 'Server'; Kb = 'KB5143580' }
+            @{ Ubr = 33917; Type = 'Server'; Kb = 'KB5143580' }
+            @{ Ubr = 10248; Type = 'Client'; Kb = 'KB5143579' }
+        ) {
+            $Srv = New-Server -Build 26100 -Ubr $Ubr -Release 533509 -Web '4.8.9366.0'; $Srv.Type = $Type
+            $null = Invoke-Run
+            $Srv.Installed | Should -Be @($Kb)
+        }
+        It 'searches the catalog by client version and architecture' {
+            $Srv = New-Server -Build 26200 -Ubr 10000 -Release 533509 -Web '4.8.9366.0'; $Srv.Type = 'Client'; $Srv.Version = '25H2'
+            $env:PROCESSOR_ARCHITECTURE = 'ARM64'
+            try { $null = Invoke-Run } finally { $env:PROCESSOR_ARCHITECTURE = $null }
+            $script:Products[0] | Should -Be 'windows 1[01],? version 25H2\b.*arm64'
+            $script:Products[-1] | Should -Be 'windows 1[01].*arm64'
+        }
+        It 'searches server titles on a server' {
+            $Srv = New-Server
+            $null = Invoke-Run
+            $script:Products | Should -Be @('server.*x64')
+        }
+        It 'adds the separate .NET 3.5 update on 26H1 when 3.5 is on' {
+            $Srv = New-Server -Build 28000 -Ubr 3782 -Release 533509 -Web '4.8.9366.0'; $Srv.Type = 'Client'; $Srv.Net35 = 1
+            $null = Invoke-Run
+            $Srv.Installed | Should -Be @('KB5138063')
+        }
+        It 'leaves .NET 3.5 alone on 26H1 when 3.5 is off or already updated' {
+            $Srv = New-Server -Build 28000 -Ubr 3782 -Release 533509 -Web '4.8.9366.0'; $Srv.Type = 'Client'
+            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
+            $Srv.Net35 = 1; $Srv.HotFixes = @('KB5138063')
+            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
+            $Srv.Installed.Count | Should -Be 0
+        }
+        It 'fails on Windows 11 23H2 with IIS, which has no IIS update' {
+            $Srv = New-Server -Build 22631 -Ubr 6000 -Release 533320 -Web '4.8.9366.0'; $Srv.Type = 'Client'; $Srv.Version = '23H2'
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'FAILED: IIS is installed but Microsoft has no IIS update*23H2*upgrade*'
+            $r.Code | Should -Be 1
+        }
+        It 'reports Windows 11 23H2 without IIS as patched once .NET is' {
+            $Srv = New-Server -Build 22631 -Ubr 6000 -Release 533320 -Web '4.8.9366.0'; $Srv.Type = 'Client'; $Srv.IIS = $false
+            (Invoke-Run).Status | Should -BeLike 'OK: patched*'
         }
         It 'skips the SSU when it is already installed' {
             $Srv = New-Server -Build 14393 -Ubr 9000; $Srv.HotFixes = @('KB5134638')
