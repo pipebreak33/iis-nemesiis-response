@@ -352,7 +352,7 @@ ends with `OK: patched, no site uses a managed (ASP.NET) app pool, nothing to ro
 | `-Force` | Rotate again although a rotation is recorded |
 | `-IncludeNonIIS` | Also run on servers without IIS (patches OS and .NET; key rotation is skipped when no managed site exists) |
 | `-NoIisReset` | Do not restart IIS after rotation |
-| `-WorkDir`, `-BackupDir` | Download and backup folders |
+| `-WorkDir`, `-BackupDir` | Download and backup folders. The work folder is removed after an install, but never when it resolves to a drive root or a very short path, and a locked file there does not fail the run |
 | `-CustomField` | NinjaOne text field that receives the result line |
 | `-WhatIf` | Dry run |
 
@@ -375,6 +375,24 @@ The script runs as System from an RMM automation. In NinjaOne:
 - Run one instance per host. A second start while `wusa` is installing returns
   `FAILED: wusa already running`, and the platform's own patch policy can collide
   with manual installs. Wait for `REBOOT REQUIRED:`, restart, then run again.
+
+### 4.2 Code review
+
+After the first field runs, the script and its tests were reviewed line by line
+for results that look right but are wrong. Fixed in that round:
+
+| Before | Now |
+|---|---|
+| Every managed site skipped (path missing) gave `OK:` and recorded the marker, so the host stayed green with old keys | `KEYS NOT ROTATED:` with rotated and skipped counts, exit 1, no marker |
+| A missing app pool stopped the run half way: some sites had new keys, no marker, no `iisreset`, and every rerun rotated again | The site is skipped as *pool missing* and counted as above |
+| `HMACSHA256` written for every app pool, which the .NET 2.0 runtime does not know | `SHA1` for pools on the 2.0 runtime, `HMACSHA256` for 4.0 |
+| A locked file in the work folder turned `REBOOT REQUIRED:` into `FAILED:` | Cleanup errors are ignored; the work folder is never removed when it is a drive root or a very short path |
+| Server 2008 R2 with PowerShell 3.0 or later ended as `SKIPPED:`, exit 0 | `FAILED: … isolate or migrate`, exit 1, as with PowerShell 2.0 |
+| `wusa` with an idle but lingering `TiWorker` or `TrustedInstaller` could wait without limit | Idle is measured by `TiWorker` CPU use, and `wusa` is stopped after 120 minutes in total |
+| Any valid Authenticode signature was accepted | The signer must also be Microsoft Corporation |
+
+The test suite grew from 95 to 118 tests, among them the Server 2025 install path,
+which no test reached before. None of these fixes has run on a host yet.
 
 ## 5. Limitations
 
@@ -402,6 +420,8 @@ The script runs as System from an RMM automation. In NinjaOne:
 - The hang fallback is covered by Pester tests. The manual version of it (stop the
   idle `wusa`, add the `.cab` with DISM) was used on a 2016 host and worked; the
   automatic path has not run on a host yet.
+- The fixes from the code review (section 4.2), among them `SHA1` keys for .NET 2.0
+  app pools and the 120-minute `wusa` limit, are covered by Pester tests only.
 
 ## 6. Recommendations
 
