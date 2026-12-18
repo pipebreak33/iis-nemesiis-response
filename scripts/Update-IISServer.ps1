@@ -11,13 +11,15 @@
        Windows update, the .NET Framework update and, on 26H1, the separate
        .NET 3.5 update. Hotpatch builds count as patched. Packages come from Microsoft
        Update Catalog, signatures are verified, wusa is used first with DISM
-       as fallback, also when wusa hangs for 20 minutes with servicing idle. The server is never restarted by the script.
+       as fallback, also when wusa hangs for 20 minutes with servicing idle or
+       runs for more than 2 hours. The server is never restarted by the script.
     2. On a patched server with IIS, reports KEYS NOT ROTATED (exit 1) until the
        machine keys have been rotated on or after the day the update was
        installed. With -RotateKeys, and only when everything is installed and no restart
        is pending, writes new explicit machineKey values for every managed
        IIS site and application and restarts IIS. Exchange and SharePoint
-       are skipped. Old web.config files are backed up first.
+       are skipped. A site that cannot be rotated (path or app pool missing)
+       ends the run with KEYS NOT ROTATED. Old web.config files are backed up first.
     Key rotation does not replace an intrusion check.
     Exit 0 = done or restart needed. Exit 1 = failed or keys not rotated.
 .PARAMETER RotateKeys
@@ -155,11 +157,23 @@ function Write-Step([string]$Message) {
     Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Message) -ForegroundColor Cyan
 }
 
+function Get-OsBuild { [Environment]::OSVersion.Version.Build }
+
+function Remove-WorkDir {
+    # Never delete a drive root or a very short path, whatever -WorkDir was set to
+    if (-not (Test-Path $WorkDir)) { return }
+    $full = [IO.Path]::GetFullPath($WorkDir)
+    if ($full -eq [IO.Path]::GetPathRoot($full) -or $full.TrimEnd('\', '/').Length -lt 8) {
+        Write-Warning "Not removing $full, the path looks unsafe"
+        return
+    }
+    Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Test-ServicingIdle {
-    # Nothing is being installed: no TiWorker or DISM, TrustedInstaller stopped
-    if (Get-Process TiWorker, dism, DismHost -ErrorAction SilentlyContinue) { return $false }
-    $ti = Get-Service TrustedInstaller -ErrorAction SilentlyContinue
-    return -not ($ti -and $ti.Status -eq 'Running')
+    # Nothing is being installed: no DISM, and TiWorker (which lingers while idle) not using CPU
+    if (Get-Process dism, DismHost -ErrorAction SilentlyContinue) { return $false }
+    return -not (Test-ServicingBusy)
 }
 
 function Invoke-Wusa {
@@ -167,15 +181,18 @@ function Invoke-Wusa {
     # through the Windows Update agent and never hand the package to the servicing
     # engine. When servicing stays idle for $IdleMinutes while wusa is open, nothing
     # is half-installed, so wusa is stopped and Hung is returned for the DISM fallback.
-    param([string]$Path, [int]$IdleMinutes = 20)
+    # A wusa that is still open after $MaxMinutes is stopped the same way.
+    param([string]$Path, [int]$IdleMinutes = 20, [int]$MaxMinutes = 120)
     $p = Start-Process wusa.exe -ArgumentList "`"$Path`" /quiet /norestart" -PassThru
     $null = $p.Handle   # keeps ExitCode readable after the process ends
     $idlePolls = 0
+    $polls = 0
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 30
         if ($p.HasExited) { break }
+        $polls++
         if (Test-ServicingIdle) { $idlePolls++ } else { $idlePolls = 0 }
-        if ($idlePolls -ge ($IdleMinutes * 2)) {
+        if ($idlePolls -ge ($IdleMinutes * 2) -or $polls -ge ($MaxMinutes * 2)) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             return New-Object psobject -Property @{ ExitCode = $null; Hung = $true }
         }
@@ -217,13 +234,14 @@ function Install-CatalogPackage {
     foreach ($url in $urls) {
         $file = Join-Path $folder ([IO.Path]::GetFileName($url))
         Start-BitsTransfer -Source $url -Destination $file
-        if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw "invalid signature on $file" }
+        $sig = Get-AuthenticodeSignature $file
+        if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw "invalid signature on $file" }
     }
 
     Write-Step "$Kb : installing (can take 20-60 min, no output until done)"
     $package = Get-ChildItem $folder -Filter "*$($Kb.ToLower())*.msu" | Select-Object -First 1
     # Server 2025 needs DISM for checkpoint updates; older DISM cannot add .msu online
-    if ([Environment]::OSVersion.Version.Build -ge 26100) {
+    if ((Get-OsBuild) -ge 26100) {
         Add-WindowsPackage -Online -PackagePath $package.FullName -NoRestart | Out-Null
     }
     else {
@@ -288,12 +306,15 @@ function Update-MachineKeys {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $done = 0
     $skipped = @()
+    $problems = 0   # skips that leave a managed site on its old keys; Exchange/SharePoint do not count
 
     foreach ($t in $targets) {
-        $runtime = (Get-Item "IIS:\AppPools\$($t.Pool)").managedRuntimeVersion
-        if (-not $runtime) { $skipped += "$($t.PsPath) (no managed runtime)"; continue }
         if ($t.Physical -match 'Exchange|SharePoint|Web Server Extensions') { $skipped += "$($t.PsPath) (Exchange/SharePoint)"; continue }
-        if (-not (Test-Path $t.Physical)) { $skipped += "$($t.PsPath) (path missing)"; continue }
+        $pool = Get-Item "IIS:\AppPools\$($t.Pool)" -ErrorAction SilentlyContinue
+        if (-not $pool) { $skipped += "$($t.PsPath) (pool missing)"; $problems++; continue }
+        $runtime = $pool.managedRuntimeVersion
+        if (-not $runtime) { $skipped += "$($t.PsPath) (no managed runtime)"; continue }
+        if (-not (Test-Path $t.Physical)) { $skipped += "$($t.PsPath) (path missing)"; $problems++; continue }
 
         if (-not $PSCmdlet.ShouldProcess($t.PsPath, 'Replace machineKey')) { $done++; continue }
 
@@ -302,7 +323,9 @@ function Update-MachineKeys {
             New-Item $BackupDir -ItemType Directory -Force | Out-Null
             Copy-Item $config (Join-Path $BackupDir ("$stamp-$done-web.config"))
         }
-        $values = [ordered]@{ validationKey = $validation; decryptionKey = $decryption; validation = 'HMACSHA256'; decryption = 'AES' }
+        # HMACSHA256 needs .NET 4.0; pools on the 2.0 runtime get SHA1
+        $algorithm = if ($runtime -like 'v2.0*') { 'SHA1' } else { 'HMACSHA256' }
+        $values = [ordered]@{ validationKey = $validation; decryptionKey = $decryption; validation = $algorithm; decryption = 'AES' }
         foreach ($name in $values.Keys) {
             Set-WebConfigurationProperty -PSPath $t.PsPath -Filter 'system.web/machineKey' -Name $name -Value $values[$name]
         }
@@ -313,10 +336,11 @@ function Update-MachineKeys {
     }
     foreach ($s in $skipped) { Write-Warning "Skipped $s" }
     if (-not $WhatIfPreference -and $done -gt 0) {
-        Set-RotationMarker
+        # The marker means every managed site has new keys
+        if ($problems -eq 0) { Set-RotationMarker }
         if (-not $NoIisReset) { & iisreset.exe /restart | Out-Null }
     }
-    return $done
+    return [pscustomobject]@{ Rotated = $done; Problems = $problems }
 }
 
 function Invoke-Main {
@@ -348,6 +372,8 @@ try {
     $target = $targets[$key]
     if (($isServer -and $serverBuilds -notcontains $build) -or (-not $isServer -and $build -eq 20348)) { $target = $null }
     if (-not $target) {
+        # 2008 R2 / Windows 7 with PowerShell 3.0 or later: same result as the PowerShell 2.0 stop
+        if (@(7600, 7601) -contains $build) { Complete-Run "FAILED: unsupported OS ($($os.ProductName), build $build), no Microsoft update listed, isolate or migrate" 1 }
         # 2012/2012 R2 (builds 9200/9600): Microsoft lists no update for these releases
         $note = if (@(9200, 9600) -contains $build) { ', no Microsoft update listed, isolate or migrate' }
                 elseif (-not $isServer) { ', release out of servicing, upgrade' } else { '' }
@@ -427,7 +453,7 @@ try {
             }
         }
         if ($WhatIfPreference) { Complete-Run "WHATIF: would install $($queue -join ', ')" }
-        if ($installed.Count -gt 0 -and (Test-Path $WorkDir)) { Remove-Item $WorkDir -Recurse -Force }
+        if ($installed.Count -gt 0) { Remove-WorkDir }
         $note = if ($later) { "; $($later -join ', ') not installed, run again after restart" } else { '; run again after restart' }
         Complete-Run "REBOOT REQUIRED: installed $($installed -join ', ')$note"
     }
@@ -463,8 +489,16 @@ try {
     if ($current -and -not $Force) { Complete-Run "OK: patched, keys already rotated $previous$since (use -Force to repeat)" }
 
     Write-Step 'Rotating ASP.NET machine keys'
-    $count = Update-MachineKeys
-    if ($WhatIfPreference) { Complete-Run "WHATIF: would rotate machine keys for $count site(s)/app(s)" }
+    $result = Update-MachineKeys
+    $count = $result.Rotated
+    $problems = $result.Problems
+    if ($WhatIfPreference) {
+        $more = if ($problems) { "; $problems site(s) would be skipped (path missing/pool missing)" } else { '' }
+        Complete-Run "WHATIF: would rotate machine keys for $count site(s)/app(s)$more"
+    }
+    if ($problems -gt 0) {
+        Complete-Run "KEYS NOT ROTATED: $count site(s)/app(s) rotated, $problems site(s) skipped (path missing/pool missing), rotate them by hand" 1
+    }
     if ($count -eq 0) {
         # Recorded so later runs without -RotateKeys report OK for this host
         Set-RotationMarker

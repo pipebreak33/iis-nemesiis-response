@@ -32,14 +32,14 @@ and ASP.NET machine-key rotation — December 2026.
 In December 2026 Microsoft shipped an out-of-band (OOB) security update for an
 actively exploited IIS vulnerability (CVE-2026-105519) two days after the regular
 .NET Framework update for the ASP.NET code-injection flaw CVE-2026-142748
-("NemesIIS"). We remediated three Windows Server hosts (2019 and 2016) through a
+("NemesIIS"). We remediated four Windows Server hosts (two on 2019, two on 2016) through a
 managed RMM platform. On Server 2016 the standard installer (`wusa.exe`) rejected
 the package as *not applicable* although DISM accepted the same payload; the
 fallback added roughly one hour of unattended installation per host. This report
 records the observed behaviour, timings and verification criteria, and provides
 one script that patches and, optionally, rotates ASP.NET machine keys.
 
-> **Scope.** A practitioner report from n = 3 hosts in one environment. It is not
+> **Scope.** A practitioner report from n = 4 hosts in one environment. It is not
 > a controlled study and makes no claim about prevalence or root cause.
 
 ## Quick start
@@ -61,12 +61,12 @@ Run elevated. Test on one host first. See [Limitations](#5-limitations).
 | Output prefix | Meaning |
 |---|---|
 | `OK:` | Patched. On a host with IIS also: machine keys rotated on or after the day the update was installed |
-| `KEYS NOT ROTATED:` | Patched, but IIS runs with keys that predate the update; exit code 1. Run with `-RotateKeys` |
+| `KEYS NOT ROTATED:` | Patched, but IIS runs with keys that predate the update; exit code 1. Run with `-RotateKeys`. Also when a managed site could not be rotated (path or app pool missing): the result line gives both counts, no marker is recorded, rotate the skipped sites by hand |
 | `REBOOT REQUIRED:` | Packages installed; restart, then run again |
 | `REBOOT PENDING:` | A restart is already waiting; exit 0 |
 | `SKIPPED:` | Server without IIS (unless `-IncludeNonIIS`), or unsupported OS build, including Server 2012 and 2012 R2 and client releases out of servicing |
 | `WHATIF:` | Dry-run result |
-| `FAILED:` | See the message; exit code 1. Also Server 2008 R2 and older (PowerShell 2.0), which have no update |
+| `FAILED:` | See the message; exit code 1. Also Server 2008 R2 / Windows 7 (build 7600/7601) and older, which have no update |
 
 An exit code of 0 does not mean the host is finished. Read the result line: only `OK:` means patched.
 
@@ -111,7 +111,10 @@ were not evaluated here.
 **Server 2008 R2 and older (PowerShell 2.0).** No Microsoft update exists for these
 releases either. The script stops right after its parameters with
 `FAILED: unsupported OS (<product>, PowerShell 2.0), no Microsoft update listed, isolate or migrate`
-and exit code 1, so the job shows as failed. Earlier versions did not parse on
+and exit code 1, so the job shows as failed. On 2008 R2 / Windows 7 with a newer
+PowerShell installed (builds 7600 and 7601) the script runs but ends with the same
+`FAILED: unsupported OS (<product>, build 7601), no Microsoft update listed, isolate or migrate`.
+Earlier versions did not parse on
 PowerShell 2.0: the job failed with a parser error before any code ran, and the
 platform still reported it as successful. The same isolate-or-migrate advice applies.
 
@@ -145,7 +148,7 @@ is not listed as installed.
 
 | Aspect | Detail |
 |---|---|
-| Hosts | Server 2019 (RDS, IIS); Server 2016 (RDS, IIS, .NET 4.7.2); Server 2016 (database host with IIS, .NET 4.8). Names omitted. |
+| Hosts | Server 2019 (RDS, IIS); Server 2019 (line-of-business web app); Server 2016 (RDS, IIS, .NET 4.7.2); Server 2016 (database host with IIS, .NET 4.8). Names omitted. |
 | Delivery | Packages from Microsoft Update Catalog, installed from an elevated RMM shell. No automatic restarts. |
 | Success criteria | OS build (`UBR`) at or above the fixed build after restart; `System.Web.dll` version at or above the fixed version; for RD Web, file hashes compared with the copies in `WinSxS`. |
 | Timing | From session timestamps; resolution about one minute. |
@@ -293,7 +296,8 @@ flowchart TD
     C --> D{Anything missing?}
     D -- yes --> E[Download from Update Catalog<br/>verify signature]
     E --> F[wusa]
-    F -- not applicable --> G[Expand .cab, DISM /Add-Package]
+    F -- not applicable / 0x80240016 --> G[Expand .cab, DISM /Add-Package]
+    F -- hang: servicing idle 20 min<br/>or 120 min in total --> X[Stop wusa] --> G
     F -- ok --> H
     G --> H[REBOOT REQUIRED<br/>exit 0, no restart]
     D -- no --> I{Restart pending?}
@@ -303,24 +307,29 @@ flowchart TD
     L -- no --> L2[OK: patched]
     L -- yes --> L3[KEYS NOT ROTATED<br/>exit 1]
     K -- yes --> M[Back up web.config<br/>write new machineKey<br/>to each managed site/app]
-    M --> N[iisreset, record marker<br/>OK: keys rotated]
+    M --> M2{Any managed site skipped<br/>path or pool missing?}
+    M2 -- yes --> M3[iisreset, no marker<br/>KEYS NOT ROTATED, exit 1]
+    M2 -- no --> N[iisreset, record marker<br/>OK: keys rotated]
 ```
 
-1. Skips unsupported builds and, by default, servers without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS. Clients always run, since the .NET flaw applies to every host.
+1. Skips unsupported builds (2012 and 2012 R2 are `SKIPPED:`, 2008 R2 / Windows 7 is `FAILED:`) and, by default, servers without IIS. With `-IncludeNonIIS` the IIS check is bypassed, so the OS and .NET updates are also handled on servers without IIS. Clients always run, since the .NET flaw applies to every host.
 2. Computes what is missing from the OS build and `System.Web.dll` version.
-3. Downloads from Update Catalog, verifies Authenticode signatures, installs with
+3. Downloads from Update Catalog, verifies Authenticode signatures (valid, and signed by Microsoft Corporation), installs with
    `wusa` and falls back to DISM on *not applicable*. It also falls back when `wusa` hangs:
    on 2016 its applicability search through the Windows Update agent can stall with
-   nothing installing. After 20 minutes with servicing idle (no `TiWorker` or DISM,
-   `TrustedInstaller` stopped) the script stops that `wusa`, which is safe because
-   nothing is half-installed, and adds the `.cab` with DISM. A `wusa` with servicing
-   at work is never stopped. If `wusa` fails with `0x80073701` (damaged
+   nothing installing. After 20 minutes with servicing idle (no DISM, and `TiWorker`
+   not using CPU) the script stops that `wusa`, which is safe because nothing is
+   half-installed, and adds the `.cab` with DISM. A `wusa` with servicing at work is
+   not stopped for being idle, but is stopped after 120 minutes in total. If `wusa` fails with `0x80073701` (damaged
    component store), it runs `DISM /RestoreHealth` once and retries. Servicing stack first on
    2016. Never restarts.
 4. With `-RotateKeys`, and only when patched with no restart pending, writes new
    explicit `machineKey` values to every managed IIS site and application
    (Exchange and SharePoint skipped), backs up `web.config`, restarts IIS and
    records a marker so a second run does not rotate again (`-Force` overrides).
+   App pools on the .NET 2.0 runtime get `SHA1` instead of `HMACSHA256`. A managed
+   site whose path or app pool is missing is skipped with a warning; the run then ends
+   with `KEYS NOT ROTATED:` (exit 1) and records no marker, so rotate those by hand.
 5. On a patched host with IIS, compares that marker with the install date of the
    fix (`Get-HotFix ... InstalledOn`). The host is `OK:` only when the keys were
    rotated on or after that day; otherwise the run ends with `KEYS NOT ROTATED:`
@@ -355,18 +364,21 @@ The script runs as System from an RMM automation. In NinjaOne:
   are strings; add presets instead of editing the script, for example
   `-IncludeNonIIS -RotateKeys -CustomField <field>` for live runs and the same
   with `-WhatIf` for dry runs.
-- `-CustomField` writes `date | status | host | run time` to a device text field
-  through `Ninja-Property-Set`. The field needs Automation permission to write.
+- `-CustomField` writes `yyyy-MM-dd HH:mm STATUS | host | hh:mm:ss` (the last part is
+  the run time) to a device text field through `Ninja-Property-Set`, cut to 199
+  characters. The field needs Automation permission to write.
   Dry runs are written too (their line starts with `WHATIF:`).
 - `SKIPPED:` and `REBOOT ...` exit with 0 and show as success in the platform.
   Read the result line, not the job status.
+- Set the job timeout to at least 2 hours. On Server 2016 the hang path takes about
+  20 minutes of waiting plus about 55 minutes of DISM installation.
 - Run one instance per host. A second start while `wusa` is installing returns
   `FAILED: wusa already running`, and the platform's own patch policy can collide
   with manual installs. Wait for `REBOOT REQUIRED:`, restart, then run again.
 
 ## 5. Limitations
 
-- n = 3 hosts, one environment, no control group.
+- n = 4 hosts, one environment, no control group.
 - The combined script has been run end to end on **two** Server 2019 hosts. Its
   predecessors (separate patch scripts and one-liners for key rotation) were used
   on the Server 2016 hosts. The 2016, 2022 and 2025 paths of the combined script,
@@ -378,6 +390,7 @@ The script runs as System from an RMM automation. In NinjaOne:
 - Rotation is not an intrusion investigation. If code execution is suspected,
   treat the host as compromised ([Talos][talos]).
 - Server 2012 and 2012 R2 are not handled: no Microsoft update is listed for them.
+- Sites whose path or app pool is missing are not rotated; the script reports them and leaves them to you.
 - The key check only knows rotations made by this script (the registry marker).
   Keys rotated by hand show as `KEYS NOT ROTATED:` until the script has run once
   with `-RotateKeys`. `InstalledOn` has no time of day, so the comparison is by day,
@@ -405,8 +418,18 @@ The script runs as System from an RMM automation. In NinjaOne:
 .
 ├── README.md
 ├── LICENSE
-└── scripts/
-    └── Update-IISServer.ps1
+├── .gitignore
+├── scripts/
+│   └── Update-IISServer.ps1
+└── tests/
+    └── Update-IISServer.Tests.ps1
+```
+
+The Pester tests (Pester 5 or later) run on any OS: Windows-only commands are
+stubbed and nothing touches the machine.
+
+```powershell
+Invoke-Pester ./tests
 ```
 
 ## References

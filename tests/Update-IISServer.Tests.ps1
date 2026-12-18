@@ -14,6 +14,7 @@ BeforeAll {
     # Stubs for commands that only exist on Windows, so they can be mocked
     function Get-Service { [CmdletBinding()] param([string]$Name) }
     function Get-HotFix { [CmdletBinding()] param([string]$Id) }
+    function Add-WindowsPackage { param([switch]$Online, $PackagePath, [switch]$NoRestart) }
     function Start-BitsTransfer { param($Source, $Destination) }
     function Get-AuthenticodeSignature { param($FilePath) }
     function Get-Website { }
@@ -64,6 +65,82 @@ Describe 'Test-ServicingBusy' {
     }
 }
 
+Describe 'Test-ServicingIdle' {
+    BeforeEach { Mock Start-Sleep { } }
+
+    It 'is false while DISM runs' {
+        Mock Get-Process { [pscustomobject]@{ Name = 'dism' } } -ParameterFilter { $Name -contains 'dism' }
+        Mock Test-ServicingBusy { $false }
+        Test-ServicingIdle | Should -BeFalse
+    }
+    It 'is false while TiWorker uses CPU' {
+        Mock Get-Process { }
+        Mock Test-ServicingBusy { $true }
+        Test-ServicingIdle | Should -BeFalse
+    }
+    It 'is true with a lingering TiWorker that does not use CPU' {
+        Mock Get-Process { }
+        Mock Test-ServicingBusy { $false }
+        Test-ServicingIdle | Should -BeTrue
+    }
+}
+
+Describe 'Invoke-Wusa' {
+    BeforeEach {
+        $script:Polls = 0
+        Mock Start-Process { $o = [pscustomobject]@{ ExitCode = 0; Id = 42 }
+            $o | Add-Member ScriptProperty HasExited { $script:Polls -ge $script:ExitAfter }; $o }
+        Mock Start-Sleep { $script:Polls++ }
+        Mock Stop-Process { }
+    }
+
+    It 'resets the idle counter when servicing becomes busy' {
+        # 39 idle polls, one busy poll, then 29 idle polls before wusa exits: never 40 in a row
+        $script:ExitAfter = 70
+        Mock Test-ServicingIdle { $script:Polls -ne 40 }
+        $r = Invoke-Wusa 'x.msu'
+        $r.Hung | Should -BeFalse
+        $r.ExitCode | Should -Be 0
+        Should -Invoke Stop-Process -Times 0
+    }
+    It 'stops wusa after 20 idle minutes' {
+        $script:ExitAfter = 1000
+        Mock Test-ServicingIdle { $true }
+        $r = Invoke-Wusa 'x.msu'
+        $r.Hung | Should -BeTrue
+        Should -Invoke Start-Sleep -Times 40
+        Should -Invoke Stop-Process -Times 1 -ParameterFilter { $Id -eq 42 }
+    }
+    It 'stops wusa after 120 minutes in total even while servicing works' {
+        $script:ExitAfter = 1000
+        Mock Test-ServicingIdle { $false }
+        $r = Invoke-Wusa 'x.msu'
+        $r.Hung | Should -BeTrue
+        $r.ExitCode | Should -BeNullOrEmpty
+        Should -Invoke Start-Sleep -Times 240
+        Should -Invoke Stop-Process -Times 1 -ParameterFilter { $Id -eq 42 }
+    }
+}
+
+Describe 'Remove-WorkDir' {
+    BeforeEach { Mock Write-Warning { } }
+
+    It 'removes a normal work folder' {
+        $WorkDir = Join-Path $TestDrive 'work'
+        New-Item $WorkDir -ItemType Directory | Out-Null
+        Remove-WorkDir
+        Test-Path $WorkDir | Should -BeFalse
+    }
+    It 'refuses <Path>' -ForEach @(@{ Path = '/' }, @{ Path = '/tmp' }) {
+        $WorkDir = $Path
+        Mock Test-Path { $true }
+        Mock Remove-Item { }
+        Remove-WorkDir
+        Should -Invoke Remove-Item -Times 0
+        Should -Invoke Write-Warning -Times 1
+    }
+}
+
 Describe 'Install-CatalogPackage' {
     BeforeEach {
         $WorkDir = $TestDrive
@@ -72,7 +149,7 @@ Describe 'Install-CatalogPackage' {
         Mock Invoke-WebRequest { [pscustomobject]@{ Content = $script:SearchHtml } } -ParameterFilter { $Uri -like '*Search.aspx*' }
         Mock Invoke-WebRequest { [pscustomobject]@{ Content = "downloadInformation[0].files[0].url = 'https://catalog.example/windows10.0-kb5143582-x64_abc.msu';" } } -ParameterFilter { $Uri -like '*DownloadDialog*' }
         Mock Start-BitsTransfer { }
-        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid' } }
+        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' } } }
         Mock Get-ChildItem { [pscustomobject]@{ FullName = 'pkg.msu' } } -ParameterFilter { $Filter -like '*.msu' }
         Mock Get-ChildItem { [pscustomobject]@{ FullName = 'pkg.cab' } } -ParameterFilter { $Filter -like '*.cab' }
         $script:WusaQueue = New-Object System.Collections.Queue
@@ -157,6 +234,31 @@ Describe 'Install-CatalogPackage' {
         { Install-CatalogPackage 'KB5143582' } | Should -Throw '*invalid signature*'
         Should -Invoke Start-Process -Times 0
     }
+    It 'throws when the signer is not Microsoft and does not install' {
+        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Someone Else' } } }
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*invalid signature*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'throws when a valid signature has no signer certificate' {
+        Mock Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid'; SignerCertificate = $null } }
+        { Install-CatalogPackage 'KB5143582' } | Should -Throw '*invalid signature*'
+    }
+    It 'installs with Add-WindowsPackage on Server 2025 and never uses wusa' {
+        Mock Get-OsBuild { 26100 }
+        Mock Add-WindowsPackage { }
+        { Install-CatalogPackage 'KB5143582' } | Should -Not -Throw
+        Should -Invoke Add-WindowsPackage -Times 1 -ParameterFilter { $Online -and $PackagePath -eq 'pkg.msu' }
+        Should -Invoke Start-Process -Times 0
+        Should -Invoke dism.exe -Times 0
+    }
+    It 'uses wusa below build 26100' {
+        Mock Get-OsBuild { 17763 }
+        Mock Add-WindowsPackage { }
+        $script:WusaExit = 0
+        Install-CatalogPackage 'KB5143582'
+        Should -Invoke Add-WindowsPackage -Times 0
+        Should -Invoke Start-Process -Times 1
+    }
     It 'downloads and installs nothing with -WhatIf' {
         Install-CatalogPackage 'KB5143582' -WhatIf
         Should -Invoke Start-BitsTransfer -Times 0
@@ -170,11 +272,11 @@ Describe 'Update-MachineKeys' {
         $NoIisReset = $false
         $script:Written = @{}
         $script:Sites = @([pscustomobject]@{ name = 'Web'; applicationPool = 'NetPool'; physicalPath = '/inetpub/web' })
-        $script:Pools = @{ NetPool = 'v4.0'; NoManaged = '' }
+        $script:Pools = @{ NetPool = 'v4.0'; OldPool = 'v2.0'; NoManaged = '' }
         Mock Import-Module { } -ParameterFilter { $Name -eq 'WebAdministration' }
         Mock Get-Website { $script:Sites }
         Mock Get-WebApplication { }
-        Mock Get-Item { [pscustomobject]@{ managedRuntimeVersion = $script:Pools[($Path -split '\\')[-1]] } } -ParameterFilter { $Path -like 'IIS:\AppPools\*' }
+        Mock Get-Item { $n = ($Path -split '\\')[-1]; if ($script:Pools.ContainsKey($n)) { [pscustomobject]@{ managedRuntimeVersion = $script:Pools[$n] } } } -ParameterFilter { $Path -like 'IIS:\AppPools\*' }
         Mock Test-Path { $true }
         Mock New-Item { }
         Mock Copy-Item { }
@@ -187,7 +289,9 @@ Describe 'Update-MachineKeys' {
     }
 
     It 'rotates a managed site, records the marker and restarts IIS' {
-        Update-MachineKeys | Should -Be 1
+        $r = Update-MachineKeys
+        $r.Rotated | Should -Be 1
+        $r.Problems | Should -Be 0
         $script:Written['IIS:\Sites\Web|validationKey'] | Should -Match '^[0-9A-F]{128}$'
         $script:Written['IIS:\Sites\Web|decryptionKey'] | Should -Match '^[0-9A-F]{64}$'
         $script:Written['IIS:\Sites\Web|validation'] | Should -Be 'HMACSHA256'
@@ -197,27 +301,60 @@ Describe 'Update-MachineKeys' {
     }
     It 'includes applications under a site' {
         Mock Get-WebApplication { [pscustomobject]@{ path = '/api'; applicationPool = 'NetPool'; PhysicalPath = '/inetpub/api' } }
-        Update-MachineKeys | Should -Be 2
+        (Update-MachineKeys).Rotated | Should -Be 2
         $script:Written.Keys | Should -Contain 'IIS:\Sites\Web\api|validationKey'
     }
     It 'skips app pools without a managed runtime and reports zero' {
         $script:Sites[0].applicationPool = 'NoManaged'
-        Update-MachineKeys | Should -Be 0
+        $r = Update-MachineKeys
+        $r.Rotated | Should -Be 0
+        $r.Problems | Should -Be 0
         Should -Invoke Set-ItemProperty -Times 0
         Should -Invoke iisreset.exe -Times 0
     }
+    It 'uses SHA1 for a v2.0 app pool and HMACSHA256 for v4.0' {
+        $script:Sites[0].applicationPool = 'OldPool'
+        Mock Get-WebApplication { [pscustomobject]@{ path = '/api'; applicationPool = 'NetPool'; PhysicalPath = '/inetpub/api' } }
+        Update-MachineKeys | Out-Null
+        $script:Written['IIS:\Sites\Web|validation'] | Should -Be 'SHA1'
+        $script:Written['IIS:\Sites\Web|decryption'] | Should -Be 'AES'
+        $script:Written['IIS:\Sites\Web\api|validation'] | Should -Be 'HMACSHA256'
+    }
+    It 'counts a missing app pool as a problem and does not abort' {
+        $script:Sites[0].applicationPool = 'Gone'
+        $r = Update-MachineKeys
+        $r.Rotated | Should -Be 0
+        $r.Problems | Should -Be 1
+        Should -Invoke Set-ItemProperty -Times 0
+    }
+    It 'counts a missing path as a problem and does not record the marker when others were rotated' {
+        Mock Get-WebApplication { [pscustomobject]@{ path = '/api'; applicationPool = 'NetPool'; PhysicalPath = '/inetpub/gone' } }
+        Mock Test-Path { $Path -notlike '*gone*' }
+        $r = Update-MachineKeys
+        $r.Rotated | Should -Be 1
+        $r.Problems | Should -Be 1
+        Should -Invoke Set-ItemProperty -Times 0
+        Should -Invoke iisreset.exe -Times 1
+    }
     It 'skips Exchange and SharePoint' {
         $script:Sites[0].physicalPath = 'C:\Program Files\Microsoft\Exchange Server\V15\FrontEnd\HttpProxy\owa'
-        Update-MachineKeys | Should -Be 0
+        $r = Update-MachineKeys
+        $r.Rotated | Should -Be 0
+        $r.Problems | Should -Be 0
         Should -Invoke Set-WebConfigurationProperty -Times 0
+    }
+    It 'does not look up the app pool of an Exchange site' {
+        $script:Sites[0].applicationPool = 'Gone'
+        $script:Sites[0].physicalPath = 'C:\Program Files\Microsoft\Exchange Server\V15\owa'
+        (Update-MachineKeys).Problems | Should -Be 0
     }
     It 'does not restart IIS with -NoIisReset' {
         $NoIisReset = $true
-        Update-MachineKeys | Should -Be 1
+        (Update-MachineKeys).Rotated | Should -Be 1
         Should -Invoke iisreset.exe -Times 0
     }
     It 'counts but changes nothing with -WhatIf' {
-        Update-MachineKeys -WhatIf | Should -Be 1
+        (Update-MachineKeys -WhatIf).Rotated | Should -Be 1
         Should -Invoke Set-WebConfigurationProperty -Times 0
         Should -Invoke Set-ItemProperty -Times 0
         Should -Invoke iisreset.exe -Times 0
@@ -254,7 +391,7 @@ Describe 'Main flow' {
             $Srv.Installed.Add($Kb)
             $script:Products = $Product
         }
-        Mock Update-MachineKeys { $Srv.Rotatable }
+        Mock Update-MachineKeys { [pscustomobject]@{ Rotated = $Srv.Rotatable; Problems = $Srv.Problems } }
         Mock Write-Step { }
         Mock Write-Warning { }
 
@@ -270,7 +407,7 @@ Describe 'Main flow' {
                 Build = $Build; Ubr = $Ubr; Type = 'Server'; Product = 'Windows Server'
                 Release = $Release; Web = $Web; IIS = $true; HotFixes = @(); Fail = @()
                 WusaRunning = $false; Busy = $false; RebootPending = $false; FreeGB = 50
-                Rotated = $null; Rotatable = 2; Version = $null; Net35 = 0; InstalledOn = $null
+                Rotated = $null; Rotatable = 2; Problems = 0; Version = $null; Net35 = 0; InstalledOn = $null
                 Installed = [System.Collections.Generic.List[string]]::new()
             }
         }
@@ -289,6 +426,12 @@ Describe 'Main flow' {
             $r = Invoke-Run
             $r.Status | Should -BeLike 'SKIPPED: unsupported OS*isolate or migrate*'
             $r.Code | Should -Be 0
+        }
+        It 'fails on 2008 R2 / Windows 7 build <Build> with PowerShell 3.0 or later' -ForEach @(@{ Build = 7600 }, @{ Build = 7601 }) {
+            $Srv = New-Server -Build $Build; $Srv.Product = 'Windows Server 2008 R2 Standard'
+            $r = Invoke-Run
+            $r.Status | Should -Be "FAILED: unsupported OS (Windows Server 2008 R2 Standard, build $Build), no Microsoft update listed, isolate or migrate"
+            $r.Code | Should -Be 1
         }
         It 'skips a client release out of servicing' {
             $Srv = New-Server -Build 22621; $Srv.Type = 'Client'
@@ -452,6 +595,14 @@ Describe 'Main flow' {
             $Srv = New-Server; $Srv.Fail = @('KB5137289')
             (Invoke-Run).Status | Should -Be 'REBOOT REQUIRED: installed KB5143582; KB5137289 not installed, run again after restart'
         }
+        It 'still reports REBOOT REQUIRED when the work folder cannot be removed' {
+            $Srv = New-Server
+            Mock Remove-WorkDir { }
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'REBOOT REQUIRED*'
+            $r.Code | Should -Be 0
+            Should -Invoke Remove-WorkDir -Times 1
+        }
         It 'fails when the first update fails' {
             $Srv = New-Server; $Srv.Fail = @('KB5143582')
             $r = Invoke-Run
@@ -514,6 +665,24 @@ Describe 'Main flow' {
         It 'rotates again with -Force' {
             $RotateKeys = $true; $Force = $true; $Srv.Rotated = '2026-12-15T12:07:00'
             (Invoke-Run).Status | Should -BeLike 'OK: patched, machine keys rotated*'
+        }
+        It 'reports KEYS NOT ROTATED (exit 1) when some sites were rotated and some skipped' {
+            $RotateKeys = $true; $Srv.Rotatable = 3; $Srv.Problems = 2
+            $r = Invoke-Run
+            $r.Status | Should -Be 'KEYS NOT ROTATED: 3 site(s)/app(s) rotated, 2 site(s) skipped (path missing/pool missing), rotate them by hand'
+            $r.Code | Should -Be 1
+            $script:MarkerSet | Should -BeFalse
+        }
+        It 'does not record the marker or report OK when every managed site was skipped' {
+            $RotateKeys = $true; $Srv.Rotatable = 0; $Srv.Problems = 1
+            $r = Invoke-Run
+            $r.Status | Should -BeLike 'KEYS NOT ROTATED: 0 site(s)/app(s) rotated, 1 site(s) skipped*'
+            $r.Code | Should -Be 1
+            $script:MarkerSet | Should -BeFalse
+        }
+        It 'mentions skipped sites in the -WhatIf result' {
+            $RotateKeys = $true; $WhatIfPreference = $true; $Srv.Problems = 1
+            (Invoke-Run).Status | Should -Be 'WHATIF: would rotate machine keys for 2 site(s)/app(s); 1 site(s) would be skipped (path missing/pool missing)'
         }
         It 'does not report zero rotated sites as rotated' {
             $RotateKeys = $true; $Srv.Rotatable = 0
